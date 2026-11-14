@@ -8,9 +8,15 @@
 
 ## 1. Repository Structure & Reference Implementation
 
-- **Skill Instructions**: [`.agents/skills/technion-assignments/SKILL.md`](.agents/skills/technion-assignments/SKILL.md)
-- **Reference Scraper (Python + Playwright)**: [`.agents/skills/technion-assignments/scripts/fetch_assignments.py`](.agents/skills/technion-assignments/scripts/fetch_assignments.py)
-- **Persistent Auth & Cache State**: `.auth/`
+- **Vercel Web App (Zero-Database Hebrew RTL Dashboard)**:
+  - [`public/index.html`](public/index.html), [`public/styles.css`](public/styles.css), [`public/app.js`](public/app.js) — Responsive Hebrew RTL single-page dashboard (Desktop, Tablet, and Smartphone) with course-grouped cards, start/end dates, not-opened-yet (`טרם נפתח`) tracking, ultra-compact filter chips, per-course sorting, and client-side `localStorage` session persistence.
+  - [`api/auth.js`](api/auth.js) — Stateless Vercel Serverless Function (`maxDuration: 60`, `playwright-core` + `@sparticuz/chromium`) handling silent OIDC cookie renewal and interactive 40-second streamed 2FA (with mobile app-switching recovery).
+  - [`api/moodle.js`](api/moodle.js) & [`api/webwork.js`](api/webwork.js) — Fast pure-HTTP Serverless Functions that scrape Moodle Timeline, Moodle course pages (`start_timestamp` + `due_timestamp`), and WeBWorK LTI sets & `/grades`.
+  - [`api/_lib/`](api/_lib/) — Shared date, cookie-jar, and HTML/LTI parser modules.
+- **Skill Instructions (CLI)**: [`.agents/skills/technion-assignments/SKILL.md`](.agents/skills/technion-assignments/SKILL.md)
+- **Reference Scraper (Python + Playwright CLI)**: [`.agents/skills/technion-assignments/scripts/fetch_assignments.py`](.agents/skills/technion-assignments/scripts/fetch_assignments.py)
+- **Automated Test Suite**: [`tests/test_lib_units.py`](tests/test_lib_units.py) and [`tests/test_frontend_e2e.py`](tests/test_frontend_e2e.py)
+- **Persistent Auth & Cache State (CLI)**: `.auth/`
   - `.auth/browser_profile/` — Persistent Chromium/Edge profile (cookies, IndexedDB, Microsoft Entra ID MFA device trust tokens).
   - `.auth/session_cookies.json` — Exported cookie jar including session-only cookies (`expires: -1`, such as `MoodleSession`).
   - `.auth/login_guard.json` — Anti-lockout circuit breaker state (failed credential hash + last SSO attempt timestamp).
