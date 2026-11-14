@@ -1,0 +1,345 @@
+import { extractCourseKey, parseMoodleActivityDates, parseWebworkDates } from "./dates.js";
+
+export function decodeHtmlEntities(str) {
+  if (!str) return "";
+  return String(str)
+    .replace(/&quot;/g, '"')
+    .replace(/&#039;|&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&amp;/g, "&")
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(parseInt(dec, 10)))
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+}
+
+export function stripHtmlTags(html) {
+  if (!html) return "";
+  return decodeHtmlEntities(String(html).replace(/<[^>]*>/g, " "))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function extractMoodleSesskey(html) {
+  const s = String(html ?? "");
+  if (s.includes("notloggedin") && !s.includes("loggedin")) {
+    return null;
+  }
+  const m = s.match(/["']?sesskey["']?\s*:\s*["']([^"']+)["']/);
+  if (!m) return null;
+  if (!s.includes("loggedin") && !s.includes("/login/logout.php")) {
+    return null;
+  }
+  return m[1];
+}
+
+export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floor(Date.now() / 1000)) {
+  const rawHtml = String(html ?? "");
+  const cid = course?.id ?? null;
+  const cname = decodeHtmlEntities(course?.fullname || course?.shortname || "");
+  const courseKey = extractCourseKey(cname || cid);
+
+  const webworkLinks = [];
+  const extraAssignments = [];
+  const activityDatesByCmid = {};
+  const seenWwUrls = new Set();
+
+  // 1. Direct webwork.technion.ac.il links anywhere on page
+  const anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let aMatch;
+  while ((aMatch = anchorRe.exec(rawHtml)) !== null) {
+    const href = decodeHtmlEntities(aMatch[1].trim());
+    const text = stripHtmlTags(aMatch[2]);
+    if (href.toLowerCase().includes("webwork.technion.ac.il") && !seenWwUrls.has(href)) {
+      seenWwUrls.add(href);
+      webworkLinks.push({
+        course_id: cid,
+        course_key: courseKey,
+        course_name: cname,
+        link_text: text || "WeBWorK",
+        url: href,
+        launch_url: href,
+        type: "direct"
+      });
+    }
+  }
+
+  // 2. Inspect li.activity blocks
+  const wwKeywords = ["webwork", "וובוורק", "ווב-וורק"];
+  const liBlocks = rawHtml.split(/<li\b[^>]*class=["'][^"']*activity[^"']*["'][^>]*>/i).slice(1);
+
+  for (const rawBlock of liBlocks) {
+    const block = rawBlock.split(/<\/li>/i)[0] || rawBlock;
+    const firstAnchor = block.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
+    if (!firstAnchor) continue;
+
+    const href = decodeHtmlEntities(firstAnchor[1].trim());
+    const instMatch = block.match(/class=["'][^"']*(?:instancename|activityname)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i);
+    let actName = instMatch ? stripHtmlTags(instMatch[1]) : stripHtmlTags(firstAnchor[2]);
+    // Remove hidden accesshide suffixes if any
+    actName = actName.replace(/\s+(מטלה|בוחן|Assignment|Quiz|External tool|כלי חיצוני)$/i, "").trim();
+
+    const blockText = stripHtmlTags(block);
+    const lowCombined = `${actName} ${blockText} ${href}`.toLowerCase();
+
+    const isLti = href.includes("/mod/lti/view.php");
+    const isUrlMod = href.includes("/mod/url/view.php");
+
+    if ((isLti || isUrlMod) && wwKeywords.some(k => lowCombined.includes(k))) {
+      if (!seenWwUrls.has(href)) {
+        seenWwUrls.add(href);
+        const mId = href.match(/[?&]id=(\d+)/);
+        const cmid = mId ? mId[1] : null;
+        const launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
+        webworkLinks.push({
+          course_id: cid,
+          course_key: courseKey,
+          course_name: cname,
+          link_text: actName || "WeBWorK",
+          url: href,
+          launch_url: launchUrl,
+          type: isLti ? "lti" : "url_mod"
+        });
+      }
+    }
+
+    if (
+      href.includes("/mod/assign/view.php") ||
+      href.includes("/mod/quiz/view.php") ||
+      href.includes("/mod/vpl/view.php")
+    ) {
+      const mId = href.match(/[?&]id=(\d+)/);
+      const cmid = mId ? mId[1] : href;
+      const datesRegionMatch = block.match(/data-region=["']activity-dates["'][^>]*>([\s\S]*?)<\/div>/i);
+      if (datesRegionMatch) {
+        const datesText = stripHtmlTags(datesRegionMatch[1]);
+        if (datesText) {
+          const parsedDates = parseMoodleActivityDates(datesText, nowTs);
+          activityDatesByCmid[cmid] = {
+            ...parsedDates,
+            raw_dates_text: datesText
+          };
+          const modType = href.includes("assign") ? "assign" : href.includes("quiz") ? "quiz" : "vpl";
+          extraAssignments.push({
+            id: `moodle:${cmid}`,
+            source: "Moodle",
+            course_key: courseKey,
+            moodle_course_id: cid,
+            webwork_course_id: null,
+            course_name: cname,
+            title: actName,
+            module: modType,
+            open_state: parsedDates.open_state,
+            start_timestamp: parsedDates.start_timestamp,
+            start_iso: parsedDates.start_iso,
+            due_timestamp: parsedDates.due_timestamp,
+            due_iso: parsedDates.due_iso,
+            completed: false,
+            overdue: parsedDates.open_state === "closed",
+            progress_text: parsedDates.open_state === "not_open" ? "טרם נפתח" : "פתוח להגשה",
+            raw_status: datesText,
+            url: href
+          });
+        }
+      }
+    }
+  }
+
+  return { webworkLinks, extraAssignments, activityDatesByCmid };
+}
+
+export function parseMoodleSubmissionStatus(html) {
+  const raw = String(html ?? "");
+  const text = stripHtmlTags(raw);
+  const isSubmitted =
+    raw.includes("submissionstatussubmitted") ||
+    text.includes("הוגש למתן ציון") ||
+    text.includes("Submitted for grading") ||
+    text.includes("100 %") ||
+    text.includes("100%");
+
+  return {
+    completed: isSubmitted,
+    progress_text: isSubmitted ? "הושלם (הוגש)" : "פתוח להגשה"
+  };
+}
+
+export function parseLtiLaunchForm(html) {
+  const raw = String(html ?? "");
+  const formMatch = raw.match(/<form\b[^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i);
+  if (!formMatch) return null;
+  const actionUrl = decodeHtmlEntities(formMatch[1].trim());
+  const formBody = formMatch[2];
+  const fields = {};
+  const inputRe = /<input\b([^>]+)>/gi;
+  let m;
+  while ((m = inputRe.exec(formBody)) !== null) {
+    const attrs = m[1];
+    const nameMatch = attrs.match(/\bname=["']([^"']+)["']/i);
+    if (!nameMatch) continue;
+    const valMatch = attrs.match(/\bvalue=["']([^"']*)["']/i);
+    const name = decodeHtmlEntities(nameMatch[1]);
+    const val = valMatch ? decodeHtmlEntities(valMatch[1]) : "";
+    fields[name] = val;
+  }
+  return { actionUrl, fields };
+}
+
+function resolveRelativeUrl(baseUrl, relativeHref) {
+  if (!relativeHref) return baseUrl;
+  try {
+    return new URL(relativeHref, baseUrl).toString();
+  } catch {
+    return relativeHref;
+  }
+}
+
+export function parseWebworkSetsPage(html, pageUrl, courseMeta = {}, nowTs = Math.floor(Date.now() / 1000)) {
+  const rawHtml = String(html ?? "");
+  let wwCourseId = courseMeta?.webwork_course_id || "";
+  try {
+    const u = new URL(pageUrl);
+    const parts = u.pathname.split("/").filter(Boolean);
+    const wwIdx = parts.indexOf("webwork2");
+    if (wwIdx !== -1 && parts[wwIdx + 1]) {
+      wwCourseId = parts[wwIdx + 1];
+    }
+  } catch {
+    // ignore URL parse error
+  }
+
+  const pageTitleMatch = rawHtml.match(/id=["']page-title["'][^>]*>([\s\S]*?)<\/h1>/i);
+  const wwPageTitle = pageTitleMatch ? stripHtmlTags(pageTitleMatch[1]) : "";
+  const canonicalCourseName = decodeHtmlEntities(
+    courseMeta?.course_name || wwPageTitle || wwCourseId || "WeBWorK"
+  );
+  const courseKey = extractCourseKey(courseMeta?.course_name || wwCourseId || canonicalCourseName);
+  const moodleCourseId = courseMeta?.moodle_course_id ?? null;
+  const launchUrl = courseMeta?.launch_url || null;
+
+  const results = [];
+  const seenSets = new Set();
+
+  // Strategy 1: WeBWorK 2.21+ Bootstrap 5 list-group-item elements
+  const liRegex = /<li\b([^>]*class=["'][^"']*list-group-item[^"']*["'][^>]*)>([\s\S]*?)<\/li>/gi;
+  let liMatch;
+  while ((liMatch = liRegex.exec(rawHtml)) !== null) {
+    const liAttrs = liMatch[1];
+    const liBody = liMatch[2];
+    if (liAttrs.includes("nav-item")) continue;
+
+    const statusAttrMatch = liAttrs.match(/\bdata-set-status=["']([^"']+)["']/i);
+    const setStatusAttr = statusAttrMatch ? statusAttrMatch[1].trim() : "";
+
+    let setName = "";
+    let setHref = "";
+    const aRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let aMatch;
+    while ((aMatch = aRe.exec(liBody)) !== null) {
+      const h = decodeHtmlEntities(aMatch[1].trim());
+      if (h.includes("hardcopy") || h.includes("grades") || h.includes("options") || h.includes("logout")) {
+        continue;
+      }
+      setHref = h;
+      setName = stripHtmlTags(aMatch[2]);
+      break;
+    }
+
+    if (!setName) {
+      const fallbackNameMatch = liBody.match(/<(?:div|span)\b[^>]*(?:dir=["']ltr["']|class=["'][^"']*fw-bold[^"']*["'])[^>]*>([\s\S]*?)<\/(?:div|span)>/i);
+      if (fallbackNameMatch) {
+        setName = stripHtmlTags(fallbackNameMatch[1]);
+      }
+    }
+
+    if (!setName || seenSets.has(setName)) continue;
+
+    const fontSmRe = /<div\b[^>]*class=["'][^"']*font-sm[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi;
+    const fontSmParts = [];
+    let smMatch;
+    while ((smMatch = fontSmRe.exec(liBody)) !== null) {
+      const t = stripHtmlTags(smMatch[1]);
+      if (t) fontSmParts.push(t);
+    }
+
+    const statusText = fontSmParts.length > 0
+      ? fontSmParts.join(" | ")
+      : stripHtmlTags(liBody).replace(setName, "").trim();
+
+    const parsedDates = parseWebworkDates(statusText, setStatusAttr, nowTs);
+    seenSets.add(setName);
+
+    let progressText = "פתוח להגשה";
+    if (parsedDates.open_state === "not_open") {
+      progressText = "טרם נפתח";
+    } else if (parsedDates.open_state === "closed") {
+      progressText = "נסגר";
+    }
+
+    results.push({
+      id: `webwork:${wwCourseId}:${setName}`,
+      source: "WeBWorK",
+      course_key: courseKey,
+      moodle_course_id: moodleCourseId,
+      webwork_course_id: wwCourseId,
+      course_name: canonicalCourseName,
+      title: setName,
+      module: "webwork_set",
+      open_state: parsedDates.open_state,
+      start_timestamp: parsedDates.start_timestamp,
+      start_iso: parsedDates.start_iso,
+      due_timestamp: parsedDates.due_timestamp,
+      due_iso: parsedDates.due_iso,
+      completed: false,
+      overdue: parsedDates.open_state === "closed",
+      progress_text: progressText,
+      raw_status: statusText,
+      url: setHref ? resolveRelativeUrl(pageUrl, setHref) : pageUrl,
+      launch_url: launchUrl
+    });
+  }
+
+  return results;
+}
+
+export function parseWebworkGradesPage(html) {
+  const rawHtml = String(html ?? "");
+  const gradesBySet = {};
+  const blocks = rawHtml.split(/<div\b[^>]*class=["'](?:[^"']*\s)?grade-item(?:\s[^"']*)?["'][^>]*>/i).slice(1);
+
+  for (const block of blocks) {
+    const titleMatch = block.match(/class=["'][^"']*grade-item-title[^"']*["'][^>]*>[\s\S]*?<(?:a|h3)\b[^>]*>([\s\S]*?)<\/(?:a|h3)>/i);
+    if (!titleMatch) continue;
+    const setName = stripHtmlTags(titleMatch[1]);
+    if (!setName) continue;
+
+    const pctMatch = block.match(/class=["'][^"']*(?:display-grade|grade-item-percent)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i);
+    const percent = pctMatch ? stripHtmlTags(pctMatch[1]) : "";
+
+    const capMatch = block.match(/<caption\b[^>]*>([\s\S]*?)<\/caption>/i);
+    const score = capMatch ? stripHtmlTags(capMatch[1]) : "";
+
+    const completed = percent.trim() === "100%";
+    gradesBySet[setName] = { percent, score, completed };
+  }
+  return gradesBySet;
+}
+
+export function mergeWebworkGrades(sets, gradesBySet = {}) {
+  return sets.map((s) => {
+    const g = gradesBySet[s.title];
+    if (!g) return s;
+    const cleanScore = (g.score || "").replace(/^Score:\s*/i, "").trim();
+    const scoreSuffix = cleanScore ? ` (${cleanScore})` : "";
+    let progressText = s.progress_text;
+    if (g.completed) {
+      progressText = `הושלם — ${g.percent}${scoreSuffix}`;
+    } else if (g.percent && s.open_state === "open") {
+      progressText = `פתוח — ${g.percent}${scoreSuffix}`;
+    }
+    return {
+      ...s,
+      completed: Boolean(g.completed),
+      progress_text: progressText
+    };
+  });
+}

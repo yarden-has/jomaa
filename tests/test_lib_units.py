@@ -91,6 +91,129 @@ def test_dates_and_cookies():
     assert res["hdr"] == "MoodleSession=newval"
 
 
+def test_html_parsers():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+        ],
+        """
+        const nowTs = 1794000000;
+        const myHtml = `<html><body class="loggedin"><script>window.M = { cfg: { sesskey: "abc123sess" } };</script><a href="/login/logout.php">Logout</a></body></html>`;
+        const sesskey = extractMoodleSesskey(myHtml);
+
+        const courseHtml = `
+          <ul>
+            <li class="activity">
+              <div class="activity-item">
+                <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=68545">
+                  <span class="instancename">מערכת וובוורק</span>
+                </a>
+              </div>
+            </li>
+            <li class="activity">
+              <div class="activity-item">
+                <a href="https://moodle26.technion.ac.il/mod/assign/view.php?id=95198">
+                  <span class="instancename">תרגיל פתוח 1 מטלה</span>
+                </a>
+                <div data-region="activity-dates">
+                  נפתח: יום שלישי, 3 נובמבר 2026, 12:00 AM מסתיים: יום חמישי, 12 נובמבר 2026, 11:59 PM
+                </div>
+              </div>
+            </li>
+            <li class="activity">
+              <div class="activity-item">
+                <a href="https://moodle26.technion.ac.il/mod/quiz/view.php?id=95999">
+                  <span class="instancename">בוחן עתידי בוחן</span>
+                </a>
+                <div data-region="activity-dates">
+                  ייפתח: יום שישי, 20 נובמבר 2026, 1:00 PM מסתיים: יום שלישי, 1 דצמבר 2026, 11:59 PM
+                </div>
+              </div>
+            </li>
+          </ul>
+        `;
+        const courseParsed = parseMoodleCoursePage(
+            courseHtml,
+            { id: 601, fullname: "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012" },
+            "https://moodle26.technion.ac.il",
+            nowTs
+        );
+
+        const subHtml = `<div class="submissionstatussubmitted">הוגש למתן ציון</div>`;
+        const subStatus = parseMoodleSubmissionStatus(subHtml);
+
+        const ltiHtml = `
+          <form action="https://webwork.technion.ac.il/webwork2/01040012_2627a/" method="POST">
+            <input type="hidden" name="oauth_consumer_key" value="technion" />
+            <input type="hidden" name="lis_person_contact_email_primary" value="student@campus.technion.ac.il" />
+          </form>
+        `;
+        const ltiForm = parseLtiLaunchForm(ltiHtml);
+
+        const wwHtml = `
+          <h1 id="page-title">חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף תשפ"ז</h1>
+          <div id="set-list-container">
+            <ol class="list-group">
+              <li class="list-group-item" data-set-status="open">
+                <div dir="ltr"><a class="fw-bold" href="/webwork2/01040012_2627a/HW01?effectiveUser=s">HW01</a></div>
+                <div class="font-sm">Open. Due 08.11.2026 @ 23:59.</div>
+              </li>
+              <li class="list-group-item" data-set-status="not-open">
+                <div dir="ltr"><a class="fw-bold" href="/webwork2/01040012_2627a/HW08?effectiveUser=s">HW08</a></div>
+                <div class="font-sm">ייפתח ב-23.12.2026 @ 06:00.</div>
+              </li>
+            </ol>
+          </div>
+        `;
+        const wwSets = parseWebworkSetsPage(
+            wwHtml,
+            "https://webwork.technion.ac.il/webwork2/01040012_2627a/?effectiveUser=s",
+            {
+              moodle_course_id: 601,
+              course_name: "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+              launch_url: "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545"
+            },
+            nowTs
+        );
+
+        const gradesHtml = `
+          <div class="grade-item">
+            <div class="grade-item-title"><a href="#">HW01</a></div>
+            <div class="display-grade">100%</div>
+            <table class="problem-table"><caption>Score: 10 out of 10</caption></table>
+          </div>
+        `;
+        const gradesMap = parseWebworkGradesPage(gradesHtml);
+        const mergedSets = mergeWebworkGrades(wwSets, gradesMap);
+
+        return { sesskey, courseParsed, subStatus, ltiForm, mergedSets };
+        """,
+    )
+    assert res["sesskey"] == "abc123sess"
+    assert len(res["courseParsed"]["webworkLinks"]) == 1
+    assert res["courseParsed"]["webworkLinks"][0]["launch_url"] == "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545"
+    assert len(res["courseParsed"]["extraAssignments"]) == 2
+    assert res["courseParsed"]["extraAssignments"][0]["title"] == "תרגיל פתוח 1"
+    assert res["courseParsed"]["extraAssignments"][0]["open_state"] == "open"
+    assert res["courseParsed"]["extraAssignments"][1]["open_state"] == "not_open"
+    assert res["subStatus"]["completed"] is True
+    assert res["ltiForm"]["actionUrl"] == "https://webwork.technion.ac.il/webwork2/01040012_2627a/"
+    assert res["ltiForm"]["fields"]["oauth_consumer_key"] == "technion"
+    assert len(res["mergedSets"]) == 2
+    hw01 = res["mergedSets"][0]
+    hw08 = res["mergedSets"][1]
+    assert hw01["completed"] is True
+    assert hw01["course_key"] == "01040012"
+    assert hw01["course_name"] == "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012"
+    assert hw08["open_state"] == "not_open"
+    assert hw08["start_timestamp"] is not None
+    assert hw08["due_timestamp"] is None
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
+    test_html_parsers()
+    print("PASS: test_html_parsers")
