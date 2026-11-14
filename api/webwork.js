@@ -1,10 +1,56 @@
 import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./_lib/cookies.js";
+import { filterExcludedTasks } from "./_lib/task-filters.js";
 import {
   parseLtiLaunchForm,
   parseWebworkSetsPage,
   parseWebworkGradesPage,
   mergeWebworkGrades
 } from "./_lib/html-parsers.js";
+
+async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookieJar, maxRedirects = 6) {
+  let currentUrl = initialUrl;
+  let method = initOpts?.method || "GET";
+  let body = initOpts?.body;
+  let extraHeaders = { ...(initOpts?.headers || {}) };
+  let jar = cookieJar;
+  let lastResp = null;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const reqHeaders = {
+      ...extraHeaders,
+      Cookie: serializeCookieHeader(jar, currentUrl)
+    };
+    if (method === "GET") {
+      delete reqHeaders["Content-Type"];
+    }
+    const resp = await fetchImpl(currentUrl, {
+      method,
+      headers: reqHeaders,
+      body: method === "POST" ? body : undefined,
+      redirect: "manual"
+    });
+    jar = mergeCookieJars(jar, extractSetCookies(resp, resp.url || currentUrl));
+    lastResp = resp;
+
+    const redirectLoc = resp.headers && typeof resp.headers.get === "function"
+      ? resp.headers.get("location")
+      : null;
+    if (!redirectLoc) {
+      if (resp.url) currentUrl = resp.url;
+      break;
+    }
+
+    currentUrl = new URL(redirectLoc, currentUrl).toString();
+    const status = resp.status || 302;
+    if (status !== 307 && status !== 308) {
+      method = "GET";
+      body = undefined;
+    }
+  }
+
+  const html = lastResp ? await lastResp.text() : "";
+  return { html, url: currentUrl, cookieJar: jar };
+}
 
 export async function executeWebworkSync({
   cookies = [],
@@ -20,49 +66,36 @@ export async function executeWebworkSync({
   }
 
   // 1. Fetch launch URL (either Moodle LTI launch.php or direct WeBWorK URL)
-  const launchResp = await fetchImpl(targetUrl, {
-    method: "GET",
-    headers: { "Cookie": serializeCookieHeader(cookieJar, targetUrl) },
-    redirect: "follow"
-  });
-  cookieJar = mergeCookieJars(cookieJar, extractSetCookies(launchResp, launchResp.url || targetUrl));
-  let currentUrl = launchResp.url || targetUrl;
-  let currentHtml = await launchResp.text();
+  let stepRes = await fetchWithCookieJar(fetchImpl, targetUrl, { method: "GET" }, cookieJar);
+  cookieJar = stepRes.cookieJar;
+  let currentUrl = stepRes.url;
+  let currentHtml = stepRes.html;
 
-  // 2. If Moodle returned an LTI auto-submit <form>, POST its OAuth parameters to WeBWorK
-  const ltiForm = parseLtiLaunchForm(currentHtml);
-  if (ltiForm && ltiForm.actionUrl) {
+  // 2. Auto-submit LTI <form> handshakes (supports both 1-step LTI 1.1 and multi-step LTI 1.3)
+  for (let formHop = 0; formHop < 3; formHop++) {
+    if (currentHtml.includes("set-list-container")) break;
+    const ltiForm = parseLtiLaunchForm(currentHtml);
+    if (!ltiForm || !ltiForm.actionUrl) break;
+
+    const actionUrl = new URL(ltiForm.actionUrl, currentUrl).toString();
     const formParams = new URLSearchParams();
     for (const [k, v] of Object.entries(ltiForm.fields)) {
       formParams.append(k, v);
     }
-    const ltiResp = await fetchImpl(ltiForm.actionUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Cookie": serializeCookieHeader(cookieJar, ltiForm.actionUrl)
+
+    stepRes = await fetchWithCookieJar(
+      fetchImpl,
+      actionUrl,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: formParams.toString()
       },
-      body: formParams.toString(),
-      redirect: "manual"
-    });
-    cookieJar = mergeCookieJars(cookieJar, extractSetCookies(ltiResp, ltiResp.url || ltiForm.actionUrl));
-    const redirectLoc = ltiResp.headers && typeof ltiResp.headers.get === "function"
-      ? ltiResp.headers.get("location")
-      : null;
-    if (redirectLoc) {
-      const nextUrl = new URL(redirectLoc, ltiForm.actionUrl).toString();
-      const followResp = await fetchImpl(nextUrl, {
-        method: "GET",
-        headers: { "Cookie": serializeCookieHeader(cookieJar, nextUrl) },
-        redirect: "follow"
-      });
-      cookieJar = mergeCookieJars(cookieJar, extractSetCookies(followResp, followResp.url || nextUrl));
-      currentUrl = followResp.url || nextUrl;
-      currentHtml = await followResp.text();
-    } else {
-      currentUrl = ltiResp.url || ltiForm.actionUrl;
-      currentHtml = await ltiResp.text();
-    }
+      cookieJar
+    );
+    cookieJar = stepRes.cookieJar;
+    currentUrl = stepRes.url;
+    currentHtml = stepRes.html;
   }
 
   // 3. Extract ww_course_id and ensure we are on the course root page (/webwork2/{ww_course_id}/)
@@ -104,6 +137,16 @@ export async function executeWebworkSync({
   );
 
   // 4. Fetch WeBWorK /grades page to enrich completion percentage and raw score
+  if (!queryStr && sets.length > 0 && sets[0].url) {
+    try {
+      const firstSetUrl = new URL(sets[0].url);
+      if (firstSetUrl.search) {
+        queryStr = firstSetUrl.search;
+      }
+    } catch {
+      // ignore
+    }
+  }
   if (wwCourseId && sets.length > 0) {
     try {
       const gradesUrl = `${webworkBaseUrl.replace(/\/$/, "")}/${wwCourseId}/grades${queryStr}`;
@@ -115,7 +158,7 @@ export async function executeWebworkSync({
       const gradesHtml = await gradesResp.text();
       const gradesMap = parseWebworkGradesPage(gradesHtml);
       return {
-        assignments: mergeWebworkGrades(sets, gradesMap),
+        assignments: filterExcludedTasks(mergeWebworkGrades(sets, gradesMap)),
         cookies: cookieJar
       };
     } catch {
@@ -124,7 +167,7 @@ export async function executeWebworkSync({
   }
 
   return {
-    assignments: sets,
+    assignments: filterExcludedTasks(sets),
     cookies: cookieJar
   };
 }

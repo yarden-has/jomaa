@@ -92,11 +92,14 @@ def test_html_parsers():
         const nowTs = 1794000000;
         const myHtml = `<html><body class="loggedin"><script>window.M = { cfg: { sesskey: "abc123sess" } };</script><a href="/login/logout.php">Logout</a></body></html>`;
         const sesskey = extractMoodleSesskey(myHtml);
+        const guestHtml = `<html><body class="notloggedin"><script>window.M = { cfg: { sesskey: "guestsess" } };</script></body></html>`;
+        const guestSesskey = extractMoodleSesskey(guestHtml);
 
         const courseHtml = `
           <ul>
             <li class="activity">
               <div class="activity-item">
+                <a href="#">תפריט</a>
                 <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=68545">
                   <span class="instancename">מערכת וובוורק</span>
                 </a>
@@ -107,8 +110,11 @@ def test_html_parsers():
                 <a href="https://moodle26.technion.ac.il/mod/assign/view.php?id=95198">
                   <span class="instancename">תרגיל פתוח 1 מטלה</span>
                 </a>
-                <div data-region="activity-dates">
-                  נפתח: יום שלישי, 3 נובמבר 2026, 12:00 AM מסתיים: יום חמישי, 12 נובמבר 2026, 11:59 PM
+                <div data-region="activity-dates" class="activity-dates">
+                  <div class="description-inner">
+                    <div><strong>נפתח:</strong> יום שלישי, 3 נובמבר 2026, 12:00 AM</div>
+                    <div><strong>מסתיים:</strong> יום חמישי, 12 נובמבר 2026, 11:59 PM</div>
+                  </div>
                 </div>
               </div>
             </li>
@@ -119,7 +125,8 @@ def test_html_parsers():
                 </a>
                 <div class="description"><ul><li>סעיף פנימי ברשימה</li></ul></div>
                 <div data-region="activity-dates">
-                  ייפתח: יום שישי, 20 נובמבר 2026, 1:00 PM מסתיים: יום שלישי, 1 דצמבר 2026, 11:59 PM
+                  <div>ייפתח: יום שישי, 20 נובמבר 2026, 1:00 PM</div>
+                  <div>מסתיים: יום שלישי, 1 דצמבר 2026, 11:59 PM</div>
                 </div>
               </div>
             </li>
@@ -132,12 +139,19 @@ def test_html_parsers():
             nowTs
         );
 
-        const subHtml = `<div class="submissionstatussubmitted">הוגש למתן ציון</div>`;
-        const subStatus = parseMoodleSubmissionStatus(subHtml);
+        const subHtml = `
+          <div data-region="activity-dates">
+            <div><strong>נפתח:</strong> יום שלישי, 3 נובמבר 2026, 1:00 PM</div>
+            <div><strong>מסתיים:</strong> יום שלישי, 24 נובמבר 2026, 11:59 PM</div>
+          </div>
+          <div class="submissionstatussubmitted">הוגש למתן ציון</div>
+        `;
+        const subStatus = parseMoodleSubmissionStatus(subHtml, nowTs);
 
         const ltiHtml = `
           <form action="https://webwork.technion.ac.il/webwork2/01040012_2627a/" method="POST">
             <input type="hidden" name="oauth_consumer_key" value="technion" />
+            <input type="hidden" name="context_title" value="חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012" />
             <input type="hidden" name="lis_person_contact_email_primary" value="student@campus.technion.ac.il" />
           </form>
         `;
@@ -179,19 +193,25 @@ def test_html_parsers():
         const gradesMap = parseWebworkGradesPage(gradesHtml);
         const mergedSets = mergeWebworkGrades(wwSets, gradesMap);
 
-        return { sesskey, courseParsed, subStatus, ltiForm, mergedSets };
+        return { sesskey, guestSesskey, courseParsed, subStatus, ltiForm, mergedSets };
         """,
     )
     assert res["sesskey"] == "abc123sess"
+    assert res["guestSesskey"] is None
     assert len(res["courseParsed"]["webworkLinks"]) == 1
     assert res["courseParsed"]["webworkLinks"][0]["launch_url"] == "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545"
     assert len(res["courseParsed"]["extraAssignments"]) == 2
     assert res["courseParsed"]["extraAssignments"][0]["title"] == "תרגיל פתוח 1"
     assert res["courseParsed"]["extraAssignments"][0]["open_state"] == "open"
+    assert res["courseParsed"]["extraAssignments"][0]["start_timestamp"] is not None
+    assert res["courseParsed"]["extraAssignments"][0]["due_timestamp"] is not None
     assert res["courseParsed"]["extraAssignments"][1]["open_state"] == "not_open"
+    assert res["courseParsed"]["extraAssignments"][1]["due_timestamp"] is not None
     assert res["subStatus"]["completed"] is True
+    assert res["subStatus"]["due_timestamp"] is not None
     assert res["ltiForm"]["actionUrl"] == "https://webwork.technion.ac.il/webwork2/01040012_2627a/"
     assert res["ltiForm"]["fields"]["oauth_consumer_key"] == "technion"
+    assert res["ltiForm"]["fields"]["context_title"] == "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012"
     assert len(res["mergedSets"]) == 2
     hw01 = res["mergedSets"][0]
     hw08 = res["mergedSets"][1]
@@ -208,6 +228,7 @@ def test_serverless_handlers():
         [
             ROOT / "api" / "_lib" / "dates.js",
             ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
             ROOT / "api" / "auth.js",
             ROOT / "api" / "moodle.js",
@@ -237,16 +258,38 @@ def test_serverless_handlers():
                     json: async () => ([{
                         error: false,
                         data: {
-                            events: [{
-                                id: 10,
-                                modulename: "assign",
-                                name: "יש להגיש תרגיל 1",
-                                activityname: "תרגיל פתוח 1",
-                                timesort: 1794520740,
-                                overdue: false,
-                                course: { id: 601, fullname: "חדו\\"א 1ת - 01040012" },
-                                action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=95198" }
-                            }]
+                            events: [
+                                {
+                                    id: 10,
+                                    modulename: "assign",
+                                    name: "יש להגיש תרגיל 1",
+                                    activityname: "תרגיל פתוח 1",
+                                    timesort: 1794520740,
+                                    overdue: false,
+                                    course: { id: 601, fullname: "חדו\\"א 1ת - 01040012" },
+                                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=95198" }
+                                },
+                                {
+                                    id: 11,
+                                    modulename: "assign",
+                                    name: "יש להגיש את בקשת מילואים",
+                                    activityname: "בקשה להפחתת מספר גיליונות מחושבים לציון הסופי (עבור משרתי מילואים)",
+                                    timesort: 1807012800,
+                                    overdue: false,
+                                    course: { id: 678, fullname: "פיסיקה 1מ - חורף - 01140071" },
+                                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=11297" }
+                                },
+                                {
+                                    id: 12,
+                                    modulename: "assign",
+                                    name: "Miluim exemptions",
+                                    activityname: "טופס הקלות מילואים / Miluim",
+                                    timesort: 1807012800,
+                                    overdue: false,
+                                    course: { id: 700, fullname: "מבוא למדעי המחשב - 02340114" },
+                                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=77777" }
+                                }
+                            ]
                         }
                     }])
                 };

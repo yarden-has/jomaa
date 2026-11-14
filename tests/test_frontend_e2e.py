@@ -93,13 +93,34 @@ def test_frontend_desktop_and_mobile():
                 "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
             },
             {
-                "id": "webwork:01040012_2627a:HW04",
+                "id": "webwork:01040012_2627a:HW10",
                 "source": "WeBWorK",
                 "course_key": "01040012",
                 "moodle_course_id": 601,
                 "webwork_course_id": "01040012_2627a",
                 "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
-                "title": "HW04",
+                "title": "HW10",
+                "module": "webwork_set",
+                "open_state": "not_open",
+                "start_timestamp": 1796579200,
+                "start_iso": "2026-12-06T06:00:00+02:00",
+                "due_timestamp": None,
+                "due_iso": None,
+                "completed": False,
+                "overdue": False,
+                "progress_text": "טרם נפתח",
+                "raw_status": "ייפתח ב-06.12.2026 @ 06:00.",
+                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW10",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
+            },
+            {
+                "id": "webwork:01040012_2627a:HW2",
+                "source": "WeBWorK",
+                "course_key": "01040012",
+                "moodle_course_id": 601,
+                "webwork_course_id": "01040012_2627a",
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "title": "HW2",
                 "module": "webwork_set",
                 "open_state": "not_open",
                 "start_timestamp": 1795579200,
@@ -110,7 +131,7 @@ def test_frontend_desktop_and_mobile():
                 "overdue": False,
                 "progress_text": "טרם נפתח",
                 "raw_status": "ייפתח ב-25.11.2026 @ 06:00.",
-                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW04",
+                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW2",
                 "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
             },
         ],
@@ -174,42 +195,78 @@ def test_frontend_desktop_and_mobile():
         assert course_cards.nth(0).get_attribute("data-expanded") == "true"
         assert course_cards.nth(1).get_attribute("data-expanded") == "true"
 
-        # Verify Calculus 1t card unifies both Moodle and WeBWorK tasks (3 tasks total: HW01, תרגיל פתוח 1, HW04)
+        # Verify Calculus 1t card unifies both Moodle and WeBWorK tasks (4 tasks total: HW01, תרגיל פתוח 1, HW2, HW10)
         calc_rows = course_cards.nth(0).locator(".task-table tbody tr")
-        assert calc_rows.count() == 3
+        assert calc_rows.count() == 4
 
-        # Verify default sort is End Date ('due' asc) -> HW01 (15/11), תרגיל פתוח 1 (16/11), HW04 (null due date last!)
+        # Verify default sort is End Date ('due' asc) -> HW01 (15/11), תרגיל פתוח 1 (16/11), and null due dates last with natural tie-breaker (HW2 before HW10!)
         assert "HW01" in calc_rows.nth(0).inner_text()
-        assert "HW04" in calc_rows.nth(2).inner_text()
+        assert "HW2" in calc_rows.nth(2).inner_text()
+        assert "HW10" in calc_rows.nth(3).inner_text()
         assert "טרם נפתח" in calc_rows.nth(2).inner_text()
+
+        # Verify natural numeric sorting by Name ('title' asc) -> HW01 before HW2 before HW10!
+        course_cards.nth(0).locator(".course-sort-select").select_option("title")
+        row_texts = [calc_rows.nth(i).inner_text() for i in range(calc_rows.count())]
+        idx_hw01 = next(i for i, txt in enumerate(row_texts) if "HW01" in txt)
+        idx_hw2 = next(i for i, txt in enumerate(row_texts) if "HW2" in txt)
+        idx_hw10 = next(i for i, txt in enumerate(row_texts) if "HW10" in txt)
+        assert idx_hw01 < idx_hw2 < idx_hw10, f"Expected HW01 < HW2 < HW10, got: {row_texts}"
 
         # Verify per-course sorting by Status ('status' asc -> Open incomplete first, then Not Open, then Completed)
         course_cards.nth(0).locator(".course-sort-select").select_option("status")
         assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
-        assert "HW04" in calc_rows.nth(1).inner_text()
-        assert "HW01" in calc_rows.nth(2).inner_text()
+        assert "HW2" in calc_rows.nth(1).inner_text()
+        assert "HW10" in calc_rows.nth(2).inner_text()
+        assert "HW01" in calc_rows.nth(3).inner_text()
 
-        # Verify Review Focus #5: sorting by 'due' in DESCENDING order still keeps null due_timestamp (HW04) last!
+        # Verify Review Focus #5: sorting by 'due' in DESCENDING order still keeps null due_timestamp (HW2, HW10) last!
         course_cards.nth(0).locator(".course-sort-select").select_option("due")
         course_cards.nth(0).locator(".course-sort-dir-btn").click()
         assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
         assert "HW01" in calc_rows.nth(1).inner_text()
-        assert "HW04" in calc_rows.nth(2).inner_text()
+        assert "HW2" in calc_rows.nth(2).inner_text()
+        assert "HW10" in calc_rows.nth(3).inner_text()
 
-        # Verify status chip filtering ('not_open' -> only HW04 remains)
+        # Verify status chip filtering ('not_open' -> HW2 and HW10 remain)
         page.locator('.chip[data-chip="not_open"]').click()
         assert page.locator(".course-card").count() == 1
-        assert page.locator(".task-table tbody tr").count() == 1
-        assert "HW04" in page.locator(".task-table tbody tr").first.inner_text()
+        assert page.locator(".task-table tbody tr").count() == 2
+        assert "HW2" in page.locator(".task-table tbody tr").first.inner_text()
 
         # Reset chip to 'all'
         page.locator('.chip[data-chip="all"]').click()
         assert page.locator(".course-card").count() == 2
 
-        # Verify XSS escaping: title with <img ...> & x < y renders as literal text and does not execute script
+        # Verify XSS escaping & submitted task future due date display:
         assert page.evaluate("() => window.__xss || null") is None
         alg_text = course_cards.nth(1).inner_text()
         assert '<img src=x onerror="window.__xss=1"> & x < y' in alg_text
+        assert "20/11/2026 23:59" in alg_text
+
+        # Verify Multi-Select Course Filter (#courseFilterBtn + #courseFilterMenu)
+        page.locator("#courseFilterBtn").click()
+        assert page.locator("#courseFilterMenu").is_visible() is True
+        # Uncheck Calculus 1t (01040012) -> only Algebra 1m1 (01040064) should be displayed
+        page.locator('#courseFilterMenu input[data-course-opt="01040012"]').uncheck()
+        assert page.locator(".course-card").count() == 1
+        assert page.locator(".course-card").first.get_attribute("data-course-key") == "01040064"
+        # Click "בחר הכל" -> both courses displayed again
+        page.locator("#courseSelectAllBtn").click()
+        assert page.locator(".course-card").count() == 2
+        # Close menu
+        page.locator("#courseFilterBtn").click()
+
+        # Verify Auth Modal requirements (no localStorage mention, no 6-digit OTP input, LTR password, loading box)
+        page.locator("#openAuthModalBtn").click()
+        modal_desc = page.locator("#authCredentialsView .modal-desc").inner_text()
+        assert "localStorage" not in modal_desc
+        assert page.locator("#techOtpInput").count() == 0
+        assert page.locator("#techPasswordInput").get_attribute("dir") == "ltr"
+        pwd_dir = page.locator("#techPasswordInput").evaluate("el => getComputedStyle(el).direction")
+        assert pwd_dir == "ltr"
+        assert page.locator("#authLoadingBox").count() == 1
+        page.locator("#closeAuthModalBtn").click()
 
         # Verify mobile 2FA recovery retries when first GET /api/auth returns {"status": "pending"}
         page.evaluate("() => window.__tryRecoverMobileAuthAttempt('att-mob-1', { intervalMs: 50, maxAttempts: 4 })")
@@ -228,7 +285,7 @@ def test_frontend_desktop_and_mobile():
         assert page.locator(".mobile-task-list").first.is_visible() is True
 
         # Verify inputs/selects have font-size >= 16px on mobile to prevent iOS Safari auto-zoom
-        select_font_size = page.locator("#courseFilter").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+        select_font_size = page.locator("#dueFilter").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
         assert select_font_size >= 16.0
 
         browser.close()

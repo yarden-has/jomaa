@@ -58,9 +58,25 @@
       </div>
 
       <div class="compact-selects-row">
-        <select id="courseFilter" class="compact-select" aria-label="סינון לפי קורס">
-          <option value="all">קורס: הכל</option>
-        </select>
+        <div class="course-multiselect" id="courseMultiselect">
+          <button
+            type="button"
+            id="courseFilterBtn"
+            class="compact-select course-multiselect-btn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-label="סינון לפי קורסים"
+          >
+            <span id="courseFilterBtnLabel">קורסים: הכל</span>
+          </button>
+          <div id="courseFilterMenu" class="course-multiselect-menu" hidden>
+            <div class="course-multiselect-actions">
+              <button type="button" class="mini-link-btn" id="courseSelectAllBtn">בחר הכל</button>
+              <button type="button" class="mini-link-btn" id="courseClearAllBtn">נקה הכל</button>
+            </div>
+            <div id="courseFilterOptionsList" class="course-multiselect-list"></div>
+          </div>
+        </div>
 
         <select id="dueFilter" class="compact-select" aria-label="סינון לפי תאריך סיום">
           <option value="all">סיום: הכל</option>
@@ -87,9 +103,9 @@
     <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
       <!-- View 1: Credentials Form -->
       <div id="authCredentialsView">
-        <h2 class="modal-title" id="authModalTitle">התחברות לחשבון הטכניון (SSO)</h2>
+        <h2 class="modal-title" id="authModalTitle">התחברות לחשבון הטכניון</h2>
         <p class="modal-desc">
-          ההתחברות מתבצעת ישירות מול Microsoft Entra ID. עוגיות החיבור נשמרות ב-<code>localStorage</code> במכשירך בלבד, כך שאימות דו-שלבי (2FA) יידרש רק אחת לכמה שבועות.
+          הזן את כתובת האימייל והסיסמה שלך בטכניון. החיבור יישאר בתוקף לאורך זמן עד שתתבקש להתחבר מחדש בעתיד.
         </p>
 
         <div class="error-banner" id="authModalError" data-visible="false"></div>
@@ -100,7 +116,8 @@
             <input
               type="email"
               id="techEmailInput"
-              class="form-input mono-num"
+              class="form-input mono-num ltr-input"
+              dir="ltr"
               placeholder="user@campus.technion.ac.il"
               autocomplete="username"
               required
@@ -112,29 +129,22 @@
             <input
               type="password"
               id="techPasswordInput"
-              class="form-input"
-               autocomplete="current-password"
+              class="form-input mono-num ltr-input"
+              dir="ltr"
+              autocomplete="current-password"
               required
-            />
-          </div>
-
-          <div class="form-field" id="otpFieldWrap" hidden>
-            <label for="techOtpInput">קוד אימות חד-פעמי (6 ספרות — אם נדרש)</label>
-            <input
-              type="text"
-              id="techOtpInput"
-              class="form-input mono-num"
-              inputmode="numeric"
-              pattern="[0-9]*"
-              maxlength="6"
-              placeholder="123456"
             />
           </div>
 
           <label class="checkbox-row">
             <input type="checkbox" id="rememberCredsCheckbox" checked />
-            <span>שמור פרטים מוצפנים בדפדפן זה לחידוש אוטומטי</span>
+            <span>שמור פרטים בדפדפן זה לחידוש חיבור אוטומטי</span>
           </label>
+
+          <div class="auth-loading-box" id="authLoadingBox" hidden role="status" aria-live="polite">
+            <span class="auth-spinner" aria-hidden="true"></span>
+            <span id="authLoadingText">מתחבר למערכת הטכניון וממתין למספר האימות...</span>
+          </div>
 
           <div style="display: flex; gap: 10px; justify-content: flex-end;">
             <button type="button" class="btn btn-secondary" id="closeAuthModalBtn">ביטול</button>

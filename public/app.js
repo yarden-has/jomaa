@@ -14,7 +14,7 @@ let state = {
   fetchedAt: null,
   userEmail: "",
   activeStatusChip: "all",
-  courseFilter: "all",
+  selectedCourses: null, // null = all courses selected; Set<string> = specific course_keys selected
   dueFilter: "all",
   customDueDate: "",
   courseSort: {}, // { [course_key]: { field: 'due'|'title'|'source'|'status'|'start', dir: 'asc'|'desc' } }
@@ -22,6 +22,22 @@ let state = {
   activeAttemptId: null,
   twoFaCountdownInterval: null
 };
+
+const naturalTitleCollator = new Intl.Collator("he", {
+  numeric: true,
+  sensitivity: "base"
+});
+
+function compareTaskTitlesNatural(a, b) {
+  return naturalTitleCollator.compare(String(a || ""), String(b || ""));
+}
+
+function isExcludedClientTask(task) {
+  if (!task || typeof task !== "object") return true;
+  if (String(task.modname || "").toLowerCase() === "zoom") return true;
+  const text = `${task.title || ""} ${task.raw_status || ""}`;
+  return /מילואים|מלואים|miluim|reserve\s+duty/i.test(text);
+}
 
 // --- Storage Helpers ---
 
@@ -220,7 +236,7 @@ function sortCourseTasks(tasks, courseKey) {
   return [...tasks].sort((a, b) => {
     let cmp = 0;
     if (sortCfg.field === "title") {
-      cmp = String(a.title || "").localeCompare(String(b.title || ""), "he");
+      cmp = compareTaskTitlesNatural(a.title, b.title);
     } else if (sortCfg.field === "source") {
       cmp = String(a.source || "").localeCompare(String(b.source || ""));
     } else if (sortCfg.field === "status") {
@@ -230,17 +246,18 @@ function sortCourseTasks(tasks, courseKey) {
       if (a.start_timestamp === null && b.start_timestamp !== null) return 1;
       if (a.start_timestamp !== null && b.start_timestamp === null) return -1;
       cmp = (a.start_timestamp || 0) - (b.start_timestamp || 0);
-      return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+      return cmp !== 0 ? cmp * mult : compareTaskTitlesNatural(a.title, b.title);
     } else {
       // 'due' (End Date) — null due timestamps always go last regardless of asc/desc
       if (a.due_timestamp === null && b.due_timestamp !== null) return 1;
       if (a.due_timestamp !== null && b.due_timestamp === null) return -1;
-      const da = a.due_timestamp ?? a.start_timestamp ?? 0;
-      const db = b.due_timestamp ?? b.start_timestamp ?? 0;
-      cmp = da - db;
-      return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+      if (a.due_timestamp === null && b.due_timestamp === null) {
+        return compareTaskTitlesNatural(a.title, b.title);
+      }
+      cmp = (a.due_timestamp || 0) - (b.due_timestamp || 0);
+      return cmp !== 0 ? cmp * mult : compareTaskTitlesNatural(a.title, b.title);
     }
-    return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+    return cmp !== 0 ? cmp * mult : compareTaskTitlesNatural(a.title, b.title);
   });
 }
 
@@ -257,15 +274,32 @@ function updateSummaryCounts() {
 }
 
 function populateCourseFilterOptions(courseGroups) {
-  const select = document.getElementById("courseFilter");
-  const currentVal = state.courseFilter;
-  select.innerHTML = `<option value="all">קורס: הכל (${courseGroups.length})</option>`;
-  for (const g of courseGroups) {
-    const opt = document.createElement("option");
-    opt.value = g.course_key;
-    opt.textContent = `${g.course_name}`;
-    if (g.course_key === currentVal) opt.selected = true;
-    select.appendChild(opt);
+  const listEl = document.getElementById("courseFilterOptionsList");
+  const labelEl = document.getElementById("courseFilterBtnLabel");
+  if (!listEl || !labelEl) return;
+
+  const total = courseGroups.length;
+  const allSelected = state.selectedCourses === null;
+
+  listEl.innerHTML = courseGroups.map((g) => {
+    const isChecked = allSelected || state.selectedCourses.has(g.course_key);
+    const safeKey = escapeHtml(g.course_key);
+    const safeName = escapeHtml(g.course_name);
+    return `
+      <label class="course-multiselect-item">
+        <input type="checkbox" data-course-opt="${safeKey}" ${isChecked ? "checked" : ""} />
+        <span class="course-multiselect-name">${safeName}</span>
+        <span class="course-code-badge">${safeKey}</span>
+      </label>
+    `;
+  }).join("");
+
+  if (allSelected || (state.selectedCourses && state.selectedCourses.size === total && total > 0)) {
+    labelEl.textContent = `קורסים: הכל (${total})`;
+  } else if (!state.selectedCourses || state.selectedCourses.size === 0) {
+    labelEl.textContent = "קורסים: ללא (0)";
+  } else {
+    labelEl.textContent = `קורסים: ${state.selectedCourses.size} נבחרו`;
   }
 }
 
@@ -284,6 +318,7 @@ function buildCourseGroups() {
   }
 
   for (const task of state.assignments) {
+    if (isExcludedClientTask(task)) continue;
     const key = task.course_key || String(task.moodle_course_id || task.webwork_course_id || "other");
     if (!groupsMap.has(key)) {
       groupsMap.set(key, {
@@ -319,7 +354,7 @@ function renderDashboard() {
   let renderedCount = 0;
 
   for (const group of courseGroups) {
-    if (state.courseFilter !== "all" && group.course_key !== state.courseFilter) {
+    if (state.selectedCourses !== null && !state.selectedCourses.has(group.course_key)) {
       continue;
     }
 
@@ -535,7 +570,7 @@ async function runSync() {
     saveJson(STORAGE_KEYS.COOKIES, cookies);
 
     state.courses = moodleData.courses || [];
-    const moodleTasks = moodleData.assignments || [];
+    const moodleTasks = (moodleData.assignments || []).filter(t => !isExcludedClientTask(t));
     state.assignments = [...moodleTasks];
     renderDashboard();
 
@@ -562,7 +597,7 @@ async function runSync() {
       const wwTasks = [];
       for (const res of wwResults) {
         if (Array.isArray(res.assignments)) {
-          wwTasks.push(...res.assignments);
+          wwTasks.push(...res.assignments.filter(t => !isExcludedClientTask(t)));
         }
         if (Array.isArray(res.cookies) && res.cookies.length > 0) {
           cookies = res.cookies;
@@ -603,6 +638,13 @@ function updateHeaderStatus() {
 
 // --- Auth & 40-Second 2FA Flow (With Mobile App-Switch Recovery) ---
 
+function setAuthLoading(visible, text = "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין") {
+  const box = document.getElementById("authLoadingBox");
+  const txt = document.getElementById("authLoadingText");
+  if (box) box.hidden = !visible;
+  if (txt && text) txt.textContent = text;
+}
+
 async function openAuthModal() {
   const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
   if (savedCreds?.email) {
@@ -611,6 +653,7 @@ async function openAuthModal() {
   if (savedCreds?.password) {
     document.getElementById("techPasswordInput").value = savedCreds.password;
   }
+  setAuthLoading(false);
   document.getElementById("authCredentialsView").hidden = false;
   document.getElementById("auth2faView").hidden = true;
   document.getElementById("authModalError").setAttribute("data-visible", "false");
@@ -620,11 +663,13 @@ async function openAuthModal() {
 function closeAuthModal() {
   clearInterval(state.twoFaCountdownInterval);
   state.activeAttemptId = null;
+  setAuthLoading(false);
   document.title = "ריכוז מטלות — הטכניון";
   document.getElementById("authModal").setAttribute("data-open", "false");
 }
 
 function showAuthModalError(msg) {
+  setAuthLoading(false);
   const el = document.getElementById("authModalError");
   el.textContent = msg;
   el.setAttribute("data-visible", "true");
@@ -633,6 +678,7 @@ function showAuthModalError(msg) {
 }
 
 function start2faCountdown(code, timeoutSeconds = 40) {
+  setAuthLoading(false);
   document.getElementById("authCredentialsView").hidden = true;
   document.getElementById("auth2faView").hidden = false;
   document.getElementById("auth2faCodeBox").textContent = code;
@@ -663,7 +709,6 @@ async function handleAuthSubmit(ev) {
   ev.preventDefault();
   const email = document.getElementById("techEmailInput").value.trim();
   const password = document.getElementById("techPasswordInput").value;
-  const otpCode = document.getElementById("techOtpInput").value.trim();
   const remember = document.getElementById("rememberCredsCheckbox").checked;
 
   // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
@@ -701,13 +746,15 @@ async function handleAuthSubmit(ev) {
 
   const submitBtn = document.getElementById("submitAuthBtn");
   submitBtn.disabled = true;
+  document.getElementById("authModalError").setAttribute("data-visible", "false");
+  setAuthLoading(true, "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין");
 
   try {
     const cookies = loadJson(STORAGE_KEYS.COOKIES, []);
     const resp = await fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ attemptId, email, password, cookies, otpCode })
+      body: JSON.stringify({ attemptId, email, password, cookies })
     });
 
     if (!resp.ok || !resp.body) {
@@ -731,11 +778,12 @@ async function handleAuthSubmit(ev) {
         if (!line) continue;
         const event = JSON.parse(line.slice(6));
 
-        if (event.type === "2FA_REQUIRED") {
+        if (event.type === "STATUS" && event.message) {
+          setAuthLoading(true, event.message);
+        } else if (event.type === "2FA_REQUIRED") {
           start2faCountdown(event.code || "אשר בנייד", event.timeoutSeconds || 40);
         } else if (event.type === "OTP_REQUIRED") {
-          document.getElementById("otpFieldWrap").hidden = false;
-          showAuthModalError(event.message || "נדרש קוד אימות בן 6 ספרות.");
+          showAuthModalError(event.message || "לא ניתן היה להפעיל אימות מספר ב-Microsoft Authenticator.");
           return;
         } else if (event.type === "ERROR") {
           if (event.isCredentialError) {
@@ -760,6 +808,7 @@ async function handleAuthSubmit(ev) {
       await tryRecoverMobileAuthAttempt(state.activeAttemptId);
     }
   } finally {
+    setAuthLoading(false);
     submitBtn.disabled = false;
   }
 }
@@ -835,12 +884,59 @@ function bindEvents() {
     });
   });
 
-  // Course & End Date filters
-  document.getElementById("courseFilter").addEventListener("change", (ev) => {
-    state.courseFilter = ev.target.value;
+  // Multi-select Course filter dropdown
+  const courseFilterBtn = document.getElementById("courseFilterBtn");
+  const courseFilterMenu = document.getElementById("courseFilterMenu");
+  const courseMultiselect = document.getElementById("courseMultiselect");
+
+  courseFilterBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    const isHidden = courseFilterMenu.hidden;
+    courseFilterMenu.hidden = !isHidden;
+    courseFilterBtn.setAttribute("aria-expanded", String(isHidden));
+  });
+
+  document.addEventListener("click", (ev) => {
+    if (courseMultiselect && !courseMultiselect.contains(ev.target)) {
+      courseFilterMenu.hidden = true;
+      courseFilterBtn.setAttribute("aria-expanded", "false");
+    }
+  });
+
+  document.getElementById("courseSelectAllBtn").addEventListener("click", () => {
+    state.selectedCourses = null;
     renderDashboard();
   });
 
+  document.getElementById("courseClearAllBtn").addEventListener("click", () => {
+    state.selectedCourses = new Set();
+    renderDashboard();
+  });
+
+  document.getElementById("courseFilterOptionsList").addEventListener("change", (ev) => {
+    const checkbox = ev.target.closest("input[data-course-opt]");
+    if (!checkbox) return;
+    const key = checkbox.getAttribute("data-course-opt");
+    const allGroups = buildCourseGroups();
+
+    if (state.selectedCourses === null) {
+      state.selectedCourses = new Set(allGroups.map(g => g.course_key));
+    }
+
+    if (checkbox.checked) {
+      state.selectedCourses.add(key);
+    } else {
+      state.selectedCourses.delete(key);
+    }
+
+    if (state.selectedCourses.size === allGroups.length && allGroups.length > 0) {
+      state.selectedCourses = null;
+    }
+
+    renderDashboard();
+  });
+
+  // End Date filter
   document.getElementById("dueFilter").addEventListener("change", (ev) => {
     state.dueFilter = ev.target.value;
     const customInput = document.getElementById("customDueDate");
@@ -915,7 +1011,7 @@ function initApp() {
   const cached = loadJson(STORAGE_KEYS.CACHE, null);
   if (cached && Array.isArray(cached.assignments) && cached.assignments.length > 0) {
     state.courses = cached.courses || [];
-    state.assignments = cached.assignments;
+    state.assignments = cached.assignments.filter(t => !isExcludedClientTask(t));
     state.fetchedAt = cached.fetchedAt || null;
     state.userEmail = cached.userEmail || "";
     updateHeaderStatus();

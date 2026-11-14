@@ -38,19 +38,21 @@ export function consumeAuthAttempt(attemptId) {
 
 async function launchAuthBrowser() {
   const pw = await import("playwright-core");
-  try {
-    const chromiumPkg = await import("@sparticuz/chromium");
-    const chromium = chromiumPkg.default || chromiumPkg;
-    const executablePath = await chromium.executablePath();
-    if (executablePath) {
-      return await pw.chromium.launch({
-        args: chromium.args,
-        executablePath,
-        headless: true
-      });
+  if (process.platform === "linux") {
+    try {
+      const chromiumPkg = await import("@sparticuz/chromium");
+      const chromium = chromiumPkg.default || chromiumPkg;
+      const executablePath = await chromium.executablePath();
+      if (executablePath) {
+        return await pw.chromium.launch({
+          args: chromium.args,
+          executablePath,
+          headless: true
+        });
+      }
+    } catch {
+      // Fallback for local desktop development (Edge / Chrome)
     }
-  } catch {
-    // Fallback for local desktop development (Edge / Chrome)
   }
   for (const channel of ["msedge", "chrome", undefined]) {
     try {

@@ -21,15 +21,37 @@ export function stripHtmlTags(html) {
 
 export function extractMoodleSesskey(html) {
   const s = String(html ?? "");
-  if (s.includes("notloggedin") && !s.includes("loggedin")) {
+  if (/\bnotloggedin\b/i.test(s)) {
     return null;
   }
   const m = s.match(/["']?sesskey["']?\s*:\s*["']([^"']+)["']/);
   if (!m) return null;
-  if (!s.includes("loggedin") && !s.includes("/login/logout.php")) {
+  if (!/\bloggedin\b/i.test(s) && !s.includes("/login/logout.php")) {
     return null;
   }
   return m[1];
+}
+
+function extractActivityDatesRegion(html) {
+  const raw = String(html ?? "");
+  const openMatch = raw.match(/<div\b[^>]*\bdata-region=(?:"activity-dates"|'activity-dates')[^>]*>/i);
+  if (!openMatch) return "";
+  const startIdx = openMatch.index + openMatch[0].length;
+  const tagRe = /<\/?div\b[^>]*>/gi;
+  tagRe.lastIndex = startIdx;
+  let depth = 1;
+  let m;
+  while ((m = tagRe.exec(raw)) !== null) {
+    if (m[0].startsWith("</")) {
+      depth--;
+      if (depth === 0) {
+        return stripHtmlTags(raw.slice(startIdx, m.index));
+      }
+    } else if (!m[0].endsWith("/>")) {
+      depth++;
+    }
+  }
+  return stripHtmlTags(raw.slice(startIdx));
 }
 
 export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floor(Date.now() / 1000)) {
@@ -42,13 +64,16 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
   const extraAssignments = [];
   const activityDatesByCmid = {};
   const seenWwUrls = new Set();
+  const wwKeywords = ["webwork", "וובוורק", "ווב-וורק"];
 
-  // 1. Direct webwork.technion.ac.il links anywhere on page
-  const anchorRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  // 1. Direct webwork.technion.ac.il links OR /mod/(lti|url)/view.php links mentioning WeBWorK anywhere on page
+  const anchorRe = /<a\b[^>]*href=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)<\/a>/gi;
   let aMatch;
   while ((aMatch = anchorRe.exec(rawHtml)) !== null) {
-    const href = decodeHtmlEntities(aMatch[1].trim());
-    const text = stripHtmlTags(aMatch[2]);
+    const href = decodeHtmlEntities((aMatch[1] || aMatch[2] || "").trim());
+    const text = stripHtmlTags(aMatch[3] || "");
+    if (!href) continue;
+
     if (href.toLowerCase().includes("webwork.technion.ac.il") && !seenWwUrls.has(href)) {
       seenWwUrls.add(href);
       webworkLinks.push({
@@ -60,23 +85,47 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
         launch_url: href,
         type: "direct"
       });
+      continue;
+    }
+
+    const isLti = href.includes("/mod/lti/view.php");
+    const isUrlMod = href.includes("/mod/url/view.php");
+    if ((isLti || isUrlMod) && !seenWwUrls.has(href)) {
+      const lowText = `${text} ${href}`.toLowerCase();
+      if (wwKeywords.some(k => lowText.includes(k))) {
+        seenWwUrls.add(href);
+        const mId = href.match(/[?&]id=(\d+)/);
+        const cmid = mId ? mId[1] : null;
+        const launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
+        webworkLinks.push({
+          course_id: cid,
+          course_key: courseKey,
+          course_name: cname,
+          link_text: text || "WeBWorK",
+          url: href,
+          launch_url: launchUrl,
+          type: isLti ? "lti" : "url_mod"
+        });
+      }
     }
   }
 
   // 2. Inspect li.activity blocks
-  const wwKeywords = ["webwork", "וובוורק", "ווב-וורק"];
   const liBlocks = rawHtml.split(/<li\b[^>]*class=["'][^"']*activity[^"']*["'][^>]*>/i).slice(1);
 
   for (const rawBlock of liBlocks) {
     const block = rawBlock;
-    const firstAnchor = block.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
-    if (!firstAnchor) continue;
+    const modAnchor =
+      block.match(/<a\b[^>]*href=(?:"([^"]*\/mod\/(?:lti|url|assign|quiz|vpl)\/view\.php[^"]*)"|'([^']*\/mod\/(?:lti|url|assign|quiz|vpl)\/view\.php[^']*)')[^>]*>([\s\S]*?)<\/a>/i) ||
+      block.match(/<a\b[^>]*href=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)<\/a>/i);
+    if (!modAnchor) continue;
 
-    const href = decodeHtmlEntities(firstAnchor[1].trim());
+    const href = decodeHtmlEntities((modAnchor[1] || modAnchor[2] || "").trim());
+    const anchorInner = modAnchor[3] || "";
     const instMatch = block.match(/class=["'][^"']*(?:instancename|activityname)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div)>/i);
-    let actName = instMatch ? stripHtmlTags(instMatch[1]) : stripHtmlTags(firstAnchor[2]);
+    let actName = instMatch ? stripHtmlTags(instMatch[1]) : stripHtmlTags(anchorInner);
     // Remove hidden accesshide suffixes if any
-    actName = actName.replace(/\s+(מטלה|בוחן|Assignment|Quiz|External tool|כלי חיצוני)$/i, "").trim();
+    actName = actName.replace(/\s+(מטלה|בוחן|Assignment|Quiz|External tool|כלי חיצוני.*|\(LTI\))$/i, "").trim();
 
     const blockText = stripHtmlTags(block);
     const lowCombined = `${actName} ${blockText} ${href}`.toLowerCase();
@@ -109,37 +158,35 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     ) {
       const mId = href.match(/[?&]id=(\d+)/);
       const cmid = mId ? mId[1] : href;
-      const datesRegionMatch = block.match(/data-region=["']activity-dates["'][^>]*>([\s\S]*?)<\/div>/i);
-      if (datesRegionMatch) {
-        const datesText = stripHtmlTags(datesRegionMatch[1]);
-        if (datesText) {
-          const parsedDates = parseMoodleActivityDates(datesText, nowTs);
-          activityDatesByCmid[cmid] = {
-            ...parsedDates,
-            raw_dates_text: datesText
-          };
-          const modType = href.includes("assign") ? "assign" : href.includes("quiz") ? "quiz" : "vpl";
-          extraAssignments.push({
-            id: `moodle:${cmid}`,
-            source: "Moodle",
-            course_key: courseKey,
-            moodle_course_id: cid,
-            webwork_course_id: null,
-            course_name: cname,
-            title: actName,
-            module: modType,
-            open_state: parsedDates.open_state,
-            start_timestamp: parsedDates.start_timestamp,
-            start_iso: parsedDates.start_iso,
-            due_timestamp: parsedDates.due_timestamp,
-            due_iso: parsedDates.due_iso,
-            completed: false,
-            overdue: parsedDates.open_state === "closed",
-            progress_text: parsedDates.open_state === "not_open" ? "טרם נפתח" : "פתוח להגשה",
-            raw_status: datesText,
-            url: href
-          });
-        }
+      const datesText = extractActivityDatesRegion(block);
+      if (datesText) {
+        const parsedDates = parseMoodleActivityDates(datesText, nowTs);
+        activityDatesByCmid[cmid] = {
+          ...parsedDates,
+          raw_dates_text: datesText
+        };
+        const modType = href.includes("assign") ? "assign" : href.includes("quiz") ? "quiz" : "vpl";
+        extraAssignments.push({
+          id: `moodle:${cmid}`,
+          cmid,
+          source: "Moodle",
+          course_key: courseKey,
+          moodle_course_id: cid,
+          webwork_course_id: null,
+          course_name: cname,
+          title: actName,
+          module: modType,
+          open_state: parsedDates.open_state,
+          start_timestamp: parsedDates.start_timestamp,
+          start_iso: parsedDates.start_iso,
+          due_timestamp: parsedDates.due_timestamp,
+          due_iso: parsedDates.due_iso,
+          completed: false,
+          overdue: parsedDates.open_state === "closed",
+          progress_text: parsedDates.open_state === "not_open" ? "טרם נפתח" : "פתוח להגשה",
+          raw_status: datesText,
+          url: href
+        });
       }
     }
   }
@@ -147,7 +194,7 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
   return { webworkLinks, extraAssignments, activityDatesByCmid };
 }
 
-export function parseMoodleSubmissionStatus(html) {
+export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() / 1000)) {
   const raw = String(html ?? "");
   const text = stripHtmlTags(raw);
   const isSubmitted =
@@ -157,28 +204,60 @@ export function parseMoodleSubmissionStatus(html) {
     text.includes("100 %") ||
     text.includes("100%");
 
+  let datesMeta = {
+    start_timestamp: null,
+    start_iso: null,
+    due_timestamp: null,
+    due_iso: null,
+    open_state: null
+  };
+
+  const regionText = extractActivityDatesRegion(raw);
+  if (regionText) {
+    datesMeta = parseMoodleActivityDates(regionText, nowTs);
+  } else {
+    // Fallback: check Moodle assign submission table row for Due date / תאריך הגשה
+    const dueRowMatch = raw.match(/<(?:th|td)[^>]*>\s*(?:תאריך הגשה|Due date|הגשה עד)\s*<\/(?:th|td)>\s*<td[^>]*>([\s\S]*?)<\/td>/i);
+    if (dueRowMatch) {
+      const rowText = `מסתיים: ${stripHtmlTags(dueRowMatch[1])}`;
+      datesMeta = parseMoodleActivityDates(rowText, nowTs);
+    }
+  }
+
   return {
     completed: isSubmitted,
-    progress_text: isSubmitted ? "הושלם (הוגש)" : "פתוח להגשה"
+    progress_text: isSubmitted ? "הושלם (הוגש)" : "פתוח להגשה",
+    ...datesMeta
   };
+}
+
+function matchHtmlAttr(attrs, attrName) {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>` + "`" + `]+))`, "i");
+  const m = attrs.match(re);
+  if (!m) return null;
+  return m[1] ?? m[2] ?? m[3] ?? "";
 }
 
 export function parseLtiLaunchForm(html) {
   const raw = String(html ?? "");
-  const formMatch = raw.match(/<form\b[^>]*action=["']([^"']+)["'][^>]*>([\s\S]*?)<\/form>/i);
+  const formMatch =
+    raw.match(/<form\b([^>]*\bid=(?:"ltiLaunchForm"|'ltiLaunchForm')[^>]*)>([\s\S]*?)<\/form>/i) ||
+    raw.match(/<form\b([^>]*\baction=(?:"[^"]+"|'[^']+')[^>]*)>([\s\S]*?)<\/form>/i);
   if (!formMatch) return null;
-  const actionUrl = decodeHtmlEntities(formMatch[1].trim());
+  const rawAction = matchHtmlAttr(formMatch[1], "action");
+  if (!rawAction) return null;
+  const actionUrl = decodeHtmlEntities(rawAction.trim());
   const formBody = formMatch[2];
   const fields = {};
   const inputRe = /<input\b([^>]+)>/gi;
   let m;
   while ((m = inputRe.exec(formBody)) !== null) {
     const attrs = m[1];
-    const nameMatch = attrs.match(/\bname=["']([^"']+)["']/i);
-    if (!nameMatch) continue;
-    const valMatch = attrs.match(/\bvalue=["']([^"']*)["']/i);
-    const name = decodeHtmlEntities(nameMatch[1]);
-    const val = valMatch ? decodeHtmlEntities(valMatch[1]) : "";
+    const rawName = matchHtmlAttr(attrs, "name");
+    if (rawName === null) continue;
+    const rawVal = matchHtmlAttr(attrs, "value");
+    const name = decodeHtmlEntities(rawName);
+    const val = rawVal !== null ? decodeHtmlEntities(rawVal) : "";
     fields[name] = val;
   }
   return { actionUrl, fields };

@@ -1,5 +1,6 @@
 import { extractCourseKey } from "./_lib/dates.js";
 import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./_lib/cookies.js";
+import { filterExcludedTasks, shouldExcludeTask } from "./_lib/task-filters.js";
 import {
   decodeHtmlEntities,
   extractMoodleSesskey,
@@ -115,7 +116,7 @@ export async function executeMoodleSync({
     const cmid = mId ? mId[1] : String(ev.id);
     const isOverdue = Boolean(ev.overdue) || (ts !== null && ts < nowTs);
 
-    moodleAssignments.push({
+    const taskObj = {
       id: `moodle:${cmid}`,
       cmid,
       source: "Moodle",
@@ -135,7 +136,10 @@ export async function executeMoodleSync({
       progress_text: isOverdue ? "באיחור / נסגר" : "פתוח להגשה",
       raw_status: decodeHtmlEntities(ev.name || ""),
       url: rawUrl
-    });
+    };
+    if (!shouldExcludeTask(taskObj)) {
+      moodleAssignments.push(taskObj);
+    }
   }
 
   // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK links, and extra assignments
@@ -164,13 +168,17 @@ export async function executeMoodleSync({
     for (const { parsed } of batchResults) {
       if (!parsed) continue;
 
-      // Enrich existing timeline assignments with course-page start_timestamp / open_state
+      // Enrich existing timeline assignments with course-page start_timestamp / due_timestamp / open_state
       for (const item of moodleAssignments) {
         if (item.cmid && parsed.activityDatesByCmid[item.cmid]) {
           const meta = parsed.activityDatesByCmid[item.cmid];
           if (meta.start_timestamp !== null) {
             item.start_timestamp = meta.start_timestamp;
             item.start_iso = meta.start_iso;
+          }
+          if (item.due_timestamp === null && meta.due_timestamp !== null) {
+            item.due_timestamp = meta.due_timestamp;
+            item.due_iso = meta.due_iso;
           }
           if (meta.open_state === "not_open") {
             item.open_state = "not_open";
@@ -187,6 +195,7 @@ export async function executeMoodleSync({
       }
 
       for (const extra of parsed.extraAssignments) {
+        if (shouldExcludeTask(extra)) continue;
         const mId = extra.url.match(/[?&]id=(\d+)/);
         const cmid = mId ? mId[1] : null;
         const alreadyExists = moodleAssignments.some(
@@ -200,7 +209,7 @@ export async function executeMoodleSync({
     }
   }
 
-  // 4. Check submission status on extra course-page assignments in batches of 4
+  // 4. Check submission status (and any page-level due dates) on extra course-page assignments in batches of 4
   for (let i = 0; i < extraAssignmentsToVerify.length; i += 4) {
     const batch = extraAssignmentsToVerify.slice(i, i + 4);
     await Promise.all(
@@ -212,10 +221,18 @@ export async function executeMoodleSync({
             headers: { "Cookie": serializeCookieHeader(cookieJar, item.url) }
           });
           const html = await resp.text();
-          const status = parseMoodleSubmissionStatus(html);
+          const status = parseMoodleSubmissionStatus(html, nowTs);
           item.completed = status.completed;
           if (status.completed) {
             item.progress_text = status.progress_text;
+          }
+          if (item.start_timestamp === null && status.start_timestamp !== null) {
+            item.start_timestamp = status.start_timestamp;
+            item.start_iso = status.start_iso;
+          }
+          if (item.due_timestamp === null && status.due_timestamp !== null) {
+            item.due_timestamp = status.due_timestamp;
+            item.due_iso = status.due_iso;
           }
         } catch {
           // ignore individual assignment check error
@@ -226,7 +243,7 @@ export async function executeMoodleSync({
 
   return {
     courses,
-    assignments: moodleAssignments,
+    assignments: filterExcludedTasks(moodleAssignments),
     webworkLinks,
     cookies: cookieJar
   };
