@@ -211,24 +211,31 @@ def test_frontend_desktop_and_mobile():
         page.wait_for_selector(".course-card", timeout=5000)
 
         course_cards = page.locator(".course-card")
-        assert course_cards.count() == 2
-        # Verify all course cards start expanded
+        # Verify DEFAULT filter ('open_incomplete' / פתוחות) ONLY displays open tasks without a submission (תרגיל פתוח 1),
+        # hiding tasks with a submission (HW00, HW01, גיליון 1) and tasks not open yet (HW2, HW10)
+        assert course_cards.count() == 1
         assert course_cards.nth(0).get_attribute("data-expanded") == "true"
-        assert course_cards.nth(1).get_attribute("data-expanded") == "true"
-
-        # Verify DEFAULT filter ('active') hides completed tasks that are past due (HW00) AND tasks not open yet (HW2, HW10),
-        # while keeping open incomplete tasks (תרגיל פתוח 1) and completed tasks whose due date hasn't passed yet (HW01, גיליון 1)
         calc_rows = course_cards.nth(0).locator(".task-table tbody tr")
-        assert calc_rows.count() == 2
+        assert calc_rows.count() == 1
         default_calc_text = course_cards.nth(0).inner_text()
-        assert "HW01" in default_calc_text
         assert "תרגיל פתוח 1" in default_calc_text
+        assert "HW01" not in default_calc_text
         assert "HW00" not in default_calc_text
         assert "HW2" not in default_calc_text
         assert "HW10" not in default_calc_text
 
-        # Switch to 'all' chip to verify all 5 Calculus tasks (HW00, HW01, תרגיל פתוח 1, HW2, HW10)
+        # Verify 'completed' chip displays submitted tasks (including active ones with future due dates like HW01 and גיליון 1)
+        page.locator('.chip[data-chip="completed"]').click()
+        assert course_cards.count() == 2
+        alg_text = course_cards.nth(1).inner_text()
+        assert '<img src=x onerror="window.__xss=1"> & x < y' in alg_text
+        assert "20/11/2026 23:59" in alg_text
+
+        # Switch to 'all' chip to verify all 5 Calculus tasks (HW00, HW01, תרגיל פתוח 1, HW2, HW10) and both expanded course cards
         page.locator('.chip[data-chip="all"]').click()
+        assert course_cards.count() == 2
+        assert course_cards.nth(0).get_attribute("data-expanded") == "true"
+        assert course_cards.nth(1).get_attribute("data-expanded") == "true"
         assert calc_rows.count() == 5
 
         # Verify default sort is End Date ('due' asc) -> HW00 (2023), HW01 (15/11), תרגיל פתוח 1 (16/11), and null due dates last with natural tie-breaker (HW2 before HW10!)
@@ -270,15 +277,10 @@ def test_frontend_desktop_and_mobile():
         assert page.locator(".task-table tbody tr").count() == 2
         assert "HW2" in page.locator(".task-table tbody tr").first.inner_text()
 
-        # Reset chip to 'active' (default)
-        page.locator('.chip[data-chip="active"]').click()
+        # Switch to 'all' for multi-select course filter test
+        page.locator('.chip[data-chip="all"]').click()
         assert page.locator(".course-card").count() == 2
-
-        # Verify XSS escaping & submitted task future due date display:
         assert page.evaluate("() => window.__xss || null") is None
-        alg_text = course_cards.nth(1).inner_text()
-        assert '<img src=x onerror="window.__xss=1"> & x < y' in alg_text
-        assert "20/11/2026 23:59" in alg_text
 
         # Verify Multi-Select Course Filter (#courseFilterBtn + #courseFilterMenu)
         page.locator("#courseFilterBtn").click()

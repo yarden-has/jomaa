@@ -13,7 +13,7 @@ let state = {
   assignments: [],
   fetchedAt: null,
   userEmail: "",
-  activeStatusChip: "active", // Default: hides completed past-due tasks + tasks not open yet
+  activeStatusChip: "open_incomplete", // Default: only open tasks without a submission
   selectedCourses: null, // null = all courses selected; Set<string> = specific course_keys selected
   dueFilter: "all",
   customDueDate: "",
@@ -37,18 +37,6 @@ function isExcludedClientTask(task) {
   if (String(task.modname || "").toLowerCase() === "zoom") return true;
   const text = `${task.title || ""} ${task.raw_status || ""}`;
   return /מילואים|מלואים|miluim|reserve\s+duty/i.test(text);
-}
-
-function isCompletedPastDue(task, nowSec = Math.floor(Date.now() / 1000)) {
-  if (!task.completed) return false;
-  if (task.due_timestamp && task.due_timestamp >= nowSec) return false;
-  return true;
-}
-
-function isDefaultVisibleTask(task, nowSec = Math.floor(Date.now() / 1000)) {
-  if (task.open_state === "not_open") return false;
-  if (isCompletedPastDue(task, nowSec)) return false;
-  return true;
 }
 
 // --- Storage Helpers ---
@@ -274,15 +262,11 @@ function sortCourseTasks(tasks, courseKey) {
 }
 
 function updateSummaryCounts() {
-  const nowSec = Math.floor(Date.now() / 1000);
   const all = state.assignments.filter(t => !isExcludedClientTask(t));
-  const activeCount = all.filter(t => isDefaultVisibleTask(t, nowSec)).length;
   const openIncomplete = all.filter(t => t.open_state === "open" && !t.completed).length;
   const notOpen = all.filter(t => t.open_state === "not_open").length;
   const completed = all.filter(t => t.completed).length;
 
-  const activeEl = document.getElementById("countActive");
-  if (activeEl) activeEl.textContent = String(activeCount);
   document.getElementById("countAll").textContent = String(all.length);
   document.getElementById("countOpen").textContent = String(openIncomplete);
   document.getElementById("countNotOpen").textContent = String(notOpen);
@@ -376,7 +360,6 @@ function renderDashboard() {
 
     const filteredTasks = group.tasks.filter((t) => {
       // Status chip filter
-      if (state.activeStatusChip === "active" && !isDefaultVisibleTask(t, nowSec)) return false;
       if (state.activeStatusChip === "open_incomplete" && (t.open_state !== "open" || t.completed)) return false;
       if (state.activeStatusChip === "not_open" && t.open_state !== "not_open") return false;
       if (state.activeStatusChip === "completed" && !t.completed) return false;
