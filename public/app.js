@@ -169,6 +169,15 @@ function isLtrString(str) {
   return /^[A-Za-z0-9_.\-\s()]+$/.test(s);
 }
 
+function escapeHtml(str) {
+  return String(str ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function isDueWithinHours(task, hours, nowSec = Math.floor(Date.now() / 1000)) {
   if (!task.due_timestamp || task.completed || task.open_state === "not_open") return false;
   const diff = task.due_timestamp - nowSec;
@@ -363,21 +372,25 @@ function renderDashboard() {
       const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
+      const safeTitle = escapeHtml(t.title);
+      const safeUrl = escapeHtml(t.url);
+      const safeLaunchUrl = escapeHtml(t.launch_url);
+      const safeProgress = escapeHtml(t.progress_text || "פתוח");
       const ltiLink = t.launch_url && t.launch_url !== t.url
-        ? `<a href="${t.launch_url}" target="_blank" rel="noopener" class="lti-helper-link" title="פתיחה ישירה דרך חיבור Moodle LTI">(כניסה דרך Moodle)</a>`
+        ? `<a href="${safeLaunchUrl}" target="_blank" rel="noopener" class="lti-helper-link" title="פתיחה ישירה דרך חיבור Moodle LTI">(כניסה דרך Moodle)</a>`
         : "";
       return `
         <tr>
           <td>
             <div class="task-title-cell">
-              <a href="${t.url}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${t.title}</a>
+              <a href="${safeUrl}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
               ${ltiLink}
             </div>
           </td>
           <td>${getSourceBadgeHtml(t.source)}</td>
           <td>${formatDateCellHtml(startDisp)}</td>
           <td>${formatDateCellHtml(dueDisp)}</td>
-          <td><span class="${getStatusBadgeClass(t, nowSec)}">${t.progress_text || "פתוח"}</span></td>
+          <td><span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span></td>
         </tr>
       `;
     }).join("");
@@ -386,11 +399,13 @@ function renderDashboard() {
       const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
-      const primaryHref = t.launch_url || t.url;
+      const primaryHref = escapeHtml(t.launch_url || t.url);
+      const safeTitle = escapeHtml(t.title);
+      const safeProgress = escapeHtml(t.progress_text || "פתוח");
       return `
         <div class="mobile-task-card">
           <div class="mobile-task-top">
-            <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${t.title}</a>
+            <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
             ${getSourceBadgeHtml(t.source)}
           </div>
           <div class="mobile-dates-grid">
@@ -404,22 +419,24 @@ function renderDashboard() {
             </div>
           </div>
           <div>
-            <span class="${getStatusBadgeClass(t, nowSec)}">${t.progress_text || "פתוח"}</span>
+            <span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span>
           </div>
         </div>
       `;
     }).join("");
 
+    const safeCourseKey = escapeHtml(group.course_key);
+    const safeCourseName = escapeHtml(group.course_name);
     const section = document.createElement("section");
     section.className = "course-card";
     section.setAttribute("data-course-key", group.course_key);
     section.setAttribute("data-expanded", state.courseExpanded[group.course_key] ? "true" : "false");
     section.innerHTML = `
       <div class="course-header-bar">
-        <button type="button" class="course-toggle-btn" data-toggle-course="${group.course_key}">
+        <button type="button" class="course-toggle-btn" data-toggle-course="${safeCourseKey}">
           <span class="course-chevron">▼</span>
-          <h2 class="course-name">${group.course_name}</h2>
-          <span class="course-code-badge">${group.course_key}</span>
+          <h2 class="course-name">${safeCourseName}</h2>
+          <span class="course-code-badge">${safeCourseKey}</span>
         </button>
 
         <div class="course-header-meta">
@@ -756,21 +773,42 @@ async function finalizeSuccessfulAuth(newCookies) {
   await runSync();
 }
 
-async function tryRecoverMobileAuthAttempt(attemptId) {
-  if (!attemptId) return;
+let activeRecoveryAttemptId = null;
+
+async function tryRecoverMobileAuthAttempt(attemptId, opts = {}) {
+  if (!attemptId || activeRecoveryAttemptId === attemptId) return;
+  activeRecoveryAttemptId = attemptId;
+  const intervalMs = opts.intervalMs ?? 1500;
+  const maxAttempts = opts.maxAttempts ?? 8;
+
   try {
-    const resp = await fetch(`/api/auth?attemptId=${encodeURIComponent(attemptId)}`);
-    if (!resp.ok) return;
-    const data = await resp.json();
-    if (data.status === "completed" && Array.isArray(data.cookies)) {
-      await finalizeSuccessfulAuth(data.cookies);
-    } else if (data.status === "error" && data.error) {
-      showAuthModalError(data.error);
+    for (let i = 0; i < maxAttempts; i++) {
+      const resp = await fetch(`/api/auth?attemptId=${encodeURIComponent(attemptId)}`);
+      if (!resp.ok) break;
+      const data = await resp.json();
+      if (data.status === "completed" && Array.isArray(data.cookies)) {
+        await finalizeSuccessfulAuth(data.cookies);
+        return;
+      }
+      if (data.status === "error" && data.error) {
+        showAuthModalError(data.error);
+        return;
+      }
+      if (data.status !== "pending" && data.status !== "2fa_required") {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, intervalMs));
     }
   } catch {
     // ignore recovery network error
+  } finally {
+    if (activeRecoveryAttemptId === attemptId) {
+      activeRecoveryAttemptId = null;
+    }
   }
 }
+
+window.__tryRecoverMobileAuthAttempt = tryRecoverMobileAuthAttempt;
 
 // --- Event Listeners & Initialization ---
 

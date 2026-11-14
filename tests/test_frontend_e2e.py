@@ -42,7 +42,7 @@ def test_frontend_desktop_and_mobile():
                 "moodle_course_id": 615,
                 "webwork_course_id": None,
                 "course_name": "אלגברה 1מ1 - חורף - 01040064",
-                "title": "גיליון 1 — מספרים מרוכבים",
+                "title": 'גיליון 1 — מספרים מרוכבים <img src=x onerror="window.__xss=1"> & x < y',
                 "module": "assign",
                 "open_state": "open",
                 "start_timestamp": 1793772000,
@@ -117,6 +117,8 @@ def test_frontend_desktop_and_mobile():
         "cookies": mock_moodle_payload["cookies"],
     }
 
+    auth_poll_calls = {"count": 0}
+
     with sync_playwright() as p:
         browser = p.chromium.launch(channel="msedge", headless=True)
 
@@ -137,11 +139,19 @@ def test_frontend_desktop_and_mobile():
                 route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_ww_payload))
             elif "/api/auth" in url:
                 if route.request.method == "GET":
-                    route.fulfill(
-                        status=200,
-                        content_type="application/json",
-                        body=json.dumps({"status": "completed", "cookies": mock_moodle_payload["cookies"]}),
-                    )
+                    auth_poll_calls["count"] += 1
+                    if auth_poll_calls["count"] == 1:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"status": "pending"}),
+                        )
+                    else:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"status": "completed", "cookies": mock_moodle_payload["cookies"]}),
+                        )
                 else:
                     sse_body = (
                         'data: {"type":"2FA_REQUIRED","mode":"number_match","code":"42","timeoutSeconds":40,"attemptId":"att-test"}\n\n'
@@ -195,6 +205,15 @@ def test_frontend_desktop_and_mobile():
         # Reset chip to 'all'
         page.locator('.chip[data-chip="all"]').click()
         assert page.locator(".course-card").count() == 2
+
+        # Verify XSS escaping: title with <img ...> & x < y renders as literal text and does not execute script
+        assert page.evaluate("() => window.__xss || null") is None
+        alg_text = course_cards.nth(1).inner_text()
+        assert '<img src=x onerror="window.__xss=1"> & x < y' in alg_text
+
+        # Verify mobile 2FA recovery retries when first GET /api/auth returns {"status": "pending"}
+        page.evaluate("() => window.__tryRecoverMobileAuthAttempt('att-mob-1', { intervalMs: 50, maxAttempts: 4 })")
+        assert auth_poll_calls["count"] >= 2, f"Expected mobile recovery to retry after pending, got {auth_poll_calls['count']} calls"
 
         # 2. Mobile Smartphone Viewport Verification (390x844 — iOS/Android)
         page.set_viewport_size({"width": 390, "height": 844})

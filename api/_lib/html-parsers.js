@@ -68,7 +68,7 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
   const liBlocks = rawHtml.split(/<li\b[^>]*class=["'][^"']*activity[^"']*["'][^>]*>/i).slice(1);
 
   for (const rawBlock of liBlocks) {
-    const block = rawBlock.split(/<\/li>/i)[0] || rawBlock;
+    const block = rawBlock;
     const firstAnchor = block.match(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/i);
     if (!firstAnchor) continue;
 

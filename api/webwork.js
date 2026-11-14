@@ -43,11 +43,26 @@ export async function executeWebworkSync({
         "Cookie": serializeCookieHeader(cookieJar, ltiForm.actionUrl)
       },
       body: formParams.toString(),
-      redirect: "follow"
+      redirect: "manual"
     });
     cookieJar = mergeCookieJars(cookieJar, extractSetCookies(ltiResp, ltiResp.url || ltiForm.actionUrl));
-    currentUrl = ltiResp.url || ltiForm.actionUrl;
-    currentHtml = await ltiResp.text();
+    const redirectLoc = ltiResp.headers && typeof ltiResp.headers.get === "function"
+      ? ltiResp.headers.get("location")
+      : null;
+    if (redirectLoc) {
+      const nextUrl = new URL(redirectLoc, ltiForm.actionUrl).toString();
+      const followResp = await fetchImpl(nextUrl, {
+        method: "GET",
+        headers: { "Cookie": serializeCookieHeader(cookieJar, nextUrl) },
+        redirect: "follow"
+      });
+      cookieJar = mergeCookieJars(cookieJar, extractSetCookies(followResp, followResp.url || nextUrl));
+      currentUrl = followResp.url || nextUrl;
+      currentHtml = await followResp.text();
+    } else {
+      currentUrl = ltiResp.url || ltiForm.actionUrl;
+      currentHtml = await ltiResp.text();
+    }
   }
 
   // 3. Extract ww_course_id and ensure we are on the course root page (/webwork2/{ww_course_id}/)

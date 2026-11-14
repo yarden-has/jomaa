@@ -117,6 +117,7 @@ def test_html_parsers():
                 <a href="https://moodle26.technion.ac.il/mod/quiz/view.php?id=95999">
                   <span class="instancename">בוחן עתידי בוחן</span>
                 </a>
+                <div class="description"><ul><li>סעיף פנימי ברשימה</li></ul></div>
                 <div data-region="activity-dates">
                   ייפתח: יום שישי, 20 נובמבר 2026, 1:00 PM מסתיים: יום שלישי, 1 דצמבר 2026, 11:59 PM
                 </div>
@@ -295,26 +296,49 @@ def test_serverless_handlers():
             nowTs: 1794000000
         });
 
-        // 3. Test WeBWorK LTI launch + Sets & Grades orchestration
-        const mockFetchWw = async (url, opts) => {
+        // 3. Test WeBWorK LTI launch + Sets & Grades orchestration (including 302 Set-Cookie on manual redirect)
+        const mockFetchWw = async (url, opts = {}) => {
             const u = String(url);
             if (u.includes("/mod/lti/launch.php")) {
                 return {
+                    status: 200,
                     url: u,
-                    headers: { getSetCookie: () => [] },
+                    headers: { get: () => null, getSetCookie: () => [] },
                     text: async () => '<form action="https://webwork.technion.ac.il/webwork2/01040012_2627a/" method="POST"><input name="key" value="k1"/></form>'
                 };
             }
+            if (opts.method === "POST") {
+                if (opts.redirect !== "manual") {
+                    throw new Error("Expected redirect: 'manual' on LTI POST so Set-Cookie is captured before following 302");
+                }
+                return {
+                    status: 302,
+                    url: u,
+                    headers: {
+                        get: (name) => String(name).toLowerCase() === "location"
+                            ? "https://webwork.technion.ac.il/webwork2/01040012_2627a/?effectiveUser=s"
+                            : null,
+                        getSetCookie: () => ["WeBWorKCourseAuthen=ww1; Path=/"]
+                    },
+                    text: async () => ""
+                };
+            }
+            const cookieHeader = (opts.headers && (opts.headers.Cookie || opts.headers.cookie)) || "";
+            if (!cookieHeader.includes("WeBWorKCourseAuthen=ww1")) {
+                throw new Error("Missing WeBWorKCourseAuthen cookie after 302 redirect: " + cookieHeader);
+            }
             if (u.includes("/grades")) {
                 return {
+                    status: 200,
                     url: u,
-                    headers: { getSetCookie: () => [] },
+                    headers: { get: () => null, getSetCookie: () => [] },
                     text: async () => '<div class="grade-item"><div class="grade-item-title"><h3>HW01</h3></div><div class="display-grade">100%</div><table class="problem-table"><caption>Score: 5 out of 5</caption></table></div>'
                 };
             }
             return {
+                status: 200,
                 url: "https://webwork.technion.ac.il/webwork2/01040012_2627a/?effectiveUser=s",
-                headers: { getSetCookie: () => ["WeBWorKCourseAuthen=ww1; Path=/"] },
+                headers: { get: () => null, getSetCookie: () => [] },
                 text: async () => '<div id="set-list-container"><ol class="list-group"><li class="list-group-item" data-set-status="open"><div dir="ltr"><a href="/webwork2/01040012_2627a/HW01">HW01</a></div><div class="font-sm">Open. Due 08.11.2026 @ 23:59.</div></li></ol></div>'
             };
         };
