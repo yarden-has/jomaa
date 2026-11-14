@@ -81,6 +81,15 @@ export function parseSetCookieHeaders(setCookieHeaders, defaultUrl) {
   return parsed;
 }
 
+export function extractSetCookies(resp, url) {
+  if (!resp || !resp.headers) return [];
+  if (typeof resp.headers.getSetCookie === "function") {
+    return parseSetCookieHeaders(resp.headers.getSetCookie(), url);
+  }
+  const single = typeof resp.headers.get === "function" ? resp.headers.get("set-cookie") : null;
+  return single ? parseSetCookieHeaders([single], url) : [];
+}
+
 export function mergeCookieJars(existing = [], incoming = []) {
   const map = new Map();
   for (const c of [...existing, ...incoming]) {

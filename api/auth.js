@@ -1,0 +1,444 @@
+import { extractMoodleSesskey } from "./_lib/html-parsers.js";
+
+const ATTEMPT_TTL_MS = 60_000;
+const TWO_FA_TIMEOUT_MS = 40_000;
+const attemptStore = new Map();
+
+export function storeAuthAttempt(attemptId, payload) {
+  if (!attemptId) return;
+  const existing = attemptStore.get(attemptId);
+  if (existing?.timer) {
+    clearTimeout(existing.timer);
+  }
+  const timer = setTimeout(() => {
+    attemptStore.delete(attemptId);
+  }, ATTEMPT_TTL_MS);
+  if (typeof timer?.unref === "function") {
+    timer.unref();
+  }
+  attemptStore.set(attemptId, {
+    ...payload,
+    updatedAt: Date.now(),
+    timer
+  });
+}
+
+export function consumeAuthAttempt(attemptId) {
+  if (!attemptId || !attemptStore.has(attemptId)) {
+    return { status: "not_found" };
+  }
+  const entry = attemptStore.get(attemptId);
+  if (entry.status === "completed" || entry.status === "error") {
+    if (entry.timer) clearTimeout(entry.timer);
+    attemptStore.delete(attemptId);
+  }
+  const { timer, ...rest } = entry;
+  return rest;
+}
+
+async function launchAuthBrowser() {
+  const pw = await import("playwright-core");
+  try {
+    const chromiumPkg = await import("@sparticuz/chromium");
+    const chromium = chromiumPkg.default || chromiumPkg;
+    const executablePath = await chromium.executablePath();
+    if (executablePath) {
+      return await pw.chromium.launch({
+        args: chromium.args,
+        executablePath,
+        headless: true
+      });
+    }
+  } catch {
+    // Fallback for local desktop development (Edge / Chrome)
+  }
+  for (const channel of ["msedge", "chrome", undefined]) {
+    try {
+      return await pw.chromium.launch({ channel, headless: true });
+    } catch {
+      continue;
+    }
+  }
+  throw new Error("Could not launch headless Chromium for authentication.");
+}
+
+function normalizeCookiesForPlaywright(cookies = []) {
+  if (!Array.isArray(cookies)) return [];
+  const valid = [];
+  for (const c of cookies) {
+    if (!c || !c.name || typeof c.value !== "string") continue;
+    const copy = {
+      name: c.name,
+      value: c.value,
+      domain: c.domain || "moodle26.technion.ac.il",
+      path: c.path || "/",
+      secure: c.secure ?? true,
+      httpOnly: c.httpOnly ?? false
+    };
+    if (typeof c.expires === "number" && c.expires > 0) {
+      copy.expires = c.expires;
+    }
+    if (c.sameSite && ["Strict", "Lax", "None"].includes(c.sameSite)) {
+      copy.sameSite = c.sameSite;
+    }
+    valid.push(copy);
+  }
+  return valid;
+}
+
+export default async function authHandler(req, res) {
+  if (req.method === "GET") {
+    const attemptId = req.query?.attemptId || new URL(req.url, "http://localhost").searchParams.get("attemptId");
+    const state = consumeAuthAttempt(attemptId);
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify(state));
+    return;
+  }
+
+  if (req.method !== "POST") {
+    res.statusCode = 405;
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.end(JSON.stringify({ error: "METHOD_NOT_ALLOWED" }));
+    return;
+  }
+
+  const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
+  const {
+    attemptId = `att-${Date.now()}`,
+    email = "",
+    password = "",
+    cookies = [],
+    otpCode = "",
+    moodleUrl = "https://moodle26.technion.ac.il"
+  } = body;
+
+  // Set up SSE headers
+  res.statusCode = 200;
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+
+  let clientClosed = false;
+  req.on?.("close", () => {
+    clientClosed = true;
+  });
+
+  const sendEvent = (payload) => {
+    if (!clientClosed) {
+      try {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      } catch {
+        clientClosed = true;
+      }
+    }
+  };
+
+  storeAuthAttempt(attemptId, { status: "pending", attemptId });
+  const keepAliveTimer = setInterval(() => {
+    if (!clientClosed) {
+      try {
+        res.write(`: keepalive\n\n`);
+      } catch {
+        clientClosed = true;
+      }
+    }
+  }, 2000);
+
+  let browser = null;
+  try {
+    sendEvent({ type: "STATUS", message: "פותח חיבור מאובטח לטכניון..." });
+    browser = await launchAuthBrowser();
+    const context = await browser.newContext({
+      viewport: { width: 1280, height: 900 },
+      ignoreHTTPSErrors: true
+    });
+
+    const initialCookies = normalizeCookiesForPlaywright(cookies);
+    if (initialCookies.length > 0) {
+      await context.addCookies(initialCookies);
+    }
+
+    const page = await context.newPage();
+    const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+
+    // 1. Check if existing cookies already grant a Moodle session
+    await page.goto(`${cleanMoodleUrl}/my/`, { waitUntil: "domcontentloaded", timeout: 20000 });
+    const initialHtml = await page.content();
+    const initialUrl = page.url();
+    if (
+      initialUrl.startsWith(cleanMoodleUrl) &&
+      !initialUrl.includes("/login/") &&
+      !initialUrl.includes("/auth/oidc/") &&
+      extractMoodleSesskey(initialHtml)
+    ) {
+      const finalCookies = await context.cookies();
+      storeAuthAttempt(attemptId, { status: "completed", cookies: finalCookies });
+      sendEvent({ type: "SUCCESS", cookies: finalCookies, silent: true });
+      res.end();
+      return;
+    }
+
+    // 2. Initiate OIDC flow (may still complete silently via ESTSAUTHPersistent)
+    sendEvent({ type: "STATUS", message: "מתחבר ל-Microsoft Entra ID..." });
+    await page.goto(`${cleanMoodleUrl}/auth/oidc/?source=loginpage`, {
+      waitUntil: "domcontentloaded",
+      timeout: 25000
+    });
+
+    // Strict Single-Shot Step Flags
+    let accountTileClicked = false;
+    let emailSubmitted = false;
+    let passwordSubmitted = false;
+    let anotherWayClicked = false;
+    let mfaProofSelected = false;
+    let otpSubmitted = false;
+    let kmsiAccepted = false;
+    let notified2faCode = null;
+    let notified2faPush = false;
+
+    let deadline = Date.now() + 52_000;
+
+    while (Date.now() < deadline) {
+      const currentUrl = page.url();
+
+      if (currentUrl.startsWith(cleanMoodleUrl) && !currentUrl.includes("/auth/oidc/")) {
+        if (currentUrl.includes("/login/")) {
+          throw new Error("[SAFETY_ABORT] הופנה חזרה לדף ההתחברות של Moodle. העצירה בוצעה למניעת נעילת חשבון.");
+        }
+        const html = await page.content();
+        if (extractMoodleSesskey(html)) {
+          const finalCookies = await context.cookies();
+          storeAuthAttempt(attemptId, { status: "completed", cookies: finalCookies });
+          sendEvent({ type: "SUCCESS", cookies: finalCookies });
+          res.end();
+          return;
+        }
+      }
+
+      // Check Microsoft Credential Error Banners (Single-Shot Circuit Breaker)
+      for (const errSel of ["#usernameError", "#passwordError", "#idSpan_Tile_Error", "#errorText"]) {
+        const loc = page.locator(errSel);
+        if ((await loc.count()) > 0 && (await loc.first().isVisible())) {
+          const errText = (await loc.first().innerText()).trim();
+          if (errText) {
+            storeAuthAttempt(attemptId, { status: "error", error: errText, isCredentialError: true });
+            sendEvent({ type: "ERROR", error: errText, isCredentialError: true });
+            res.end();
+            return;
+          }
+        }
+      }
+
+      // Check MFA Error / Denied Banners
+      for (const mfaErrSel of ["#idDiv_SAOTCAS_Error", "#idSpan_SAOTCC_Error_OTC"]) {
+        const loc = page.locator(mfaErrSel);
+        if ((await loc.count()) > 0 && (await loc.first().isVisible())) {
+          const errText = (await loc.first().innerText()).trim();
+          if (errText) {
+            storeAuthAttempt(attemptId, { status: "error", error: errText, isMfaError: true });
+            sendEvent({ type: "ERROR", error: errText, isMfaError: true });
+            res.end();
+            return;
+          }
+        }
+      }
+
+      // A. Pick an account tile
+      if (email && !accountTileClicked && !emailSubmitted) {
+        const tile = page.locator(`div[data-test-id="${email}"]`);
+        if ((await tile.count()) > 0 && (await tile.first().isVisible())) {
+          accountTileClicked = true;
+          emailSubmitted = true;
+          await tile.first().click();
+          await page.waitForTimeout(1500);
+          continue;
+        }
+      }
+
+      // B. Email Input
+      const emailInput = page.locator('input[name="loginfmt"]');
+      if ((await emailInput.count()) > 0 && (await emailInput.first().isVisible()) && !emailSubmitted) {
+        if (!email) {
+          throw new Error("נדרשת כתובת אימייל של הטכניון להתחברות.");
+        }
+        emailSubmitted = true;
+        sendEvent({ type: "STATUS", message: "מזין כתובת אימייל..." });
+        await emailInput.first().fill(email);
+        await page.waitForTimeout(300);
+        await page.locator("#idSIButton9").first().click();
+        await page.waitForTimeout(1500);
+        continue;
+      }
+
+      // C. Password Input
+      const passwdInput = page.locator('input[name="passwd"]');
+      if ((await passwdInput.count()) > 0 && (await passwdInput.first().isVisible()) && !passwordSubmitted) {
+        if (!password) {
+          throw new Error("נדרשת סיסמה להתחברות (פג תוקף החיבור השמור).");
+        }
+        passwordSubmitted = true;
+        sendEvent({ type: "STATUS", message: "מאמת סיסמה..." });
+        await passwdInput.first().fill(password);
+        await page.waitForTimeout(300);
+        await page.locator("#idSIButton9").first().click();
+        await page.waitForTimeout(1800);
+        continue;
+      }
+
+      // D1. Escape Windows Hello / Passkey prompt once
+      const anotherWay = page.locator("#signInAnotherWay");
+      if (
+        (await anotherWay.count()) > 0 &&
+        (await anotherWay.first().isVisible()) &&
+        !anotherWayClicked &&
+        !mfaProofSelected &&
+        (await page.locator("#idRichContext_DisplaySign").count()) === 0 &&
+        (await page.locator("#idDiv_SAOTCS_Proofs div[data-value]").count()) === 0
+      ) {
+        anotherWayClicked = true;
+        await anotherWay.first().click();
+        await page.waitForTimeout(1500);
+        continue;
+      }
+
+      // D2. MFA Proof Selection (Once! Prefer PhoneAppNotification)
+      const proofs = page.locator("#idDiv_SAOTCS_Proofs div[data-value]");
+      if ((await proofs.count()) > 0 && (await proofs.first().isVisible()) && !mfaProofSelected) {
+        let chosenProof = null;
+        const phonePush = page.locator('#idDiv_SAOTCS_Proofs div[data-value="PhoneAppNotification"]');
+        if ((await phonePush.count()) > 0 && (await phonePush.first().isVisible())) {
+          chosenProof = phonePush.first();
+        } else {
+          const count = await proofs.count();
+          for (let i = 0; i < count; i++) {
+            const candidate = proofs.nth(i);
+            const txt = ((await candidate.innerText()) || "").toLowerCase();
+            const val = ((await candidate.getAttribute("data-value")) || "").toLowerCase();
+            if (["face", "fingerprint", "security key", "fido", "hello"].some(s => txt.includes(s) || val.includes(s))) {
+              continue;
+            }
+            if (["authenticator", "approve", "notification", "אשר", "אימות", "sms", "otp"].some(k => txt.includes(k) || val.includes(k))) {
+              chosenProof = candidate;
+              break;
+            }
+          }
+          if (!chosenProof) chosenProof = proofs.first();
+        }
+        mfaProofSelected = true;
+        await chosenProof.click();
+        await page.waitForTimeout(1800);
+        continue;
+      }
+
+      // E. Check "Don't ask again for X days" on MFA screen
+      const rememberMfa = page.locator("#idChkBx_SAOTCAS_TD");
+      if ((await rememberMfa.count()) > 0 && (await rememberMfa.first().isVisible())) {
+        try {
+          if (!(await rememberMfa.first().isChecked())) {
+            await rememberMfa.first().check();
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      // F. Number Matching Display (#idRichContext_DisplaySign) — 40s window
+      const signLoc = page.locator("#idRichContext_DisplaySign");
+      if ((await signLoc.count()) > 0 && (await signLoc.first().isVisible())) {
+        const code = (await signLoc.first().innerText()).trim();
+        if (code && code !== notified2faCode) {
+          notified2faCode = code;
+          deadline = Math.min(deadline, Date.now() + TWO_FA_TIMEOUT_MS);
+          storeAuthAttempt(attemptId, { status: "2fa_required", mode: "number_match", code, timeoutSeconds: 40 });
+          sendEvent({
+            type: "2FA_REQUIRED",
+            mode: "number_match",
+            code,
+            timeoutSeconds: 40,
+            attemptId
+          });
+        }
+        await page.waitForTimeout(1200);
+        continue;
+      }
+
+      // G. Push Approval without number matching (#idDiv_SAOTCAS_Description)
+      const pushLoc = page.locator("#idDiv_SAOTCAS_Description");
+      if ((await pushLoc.count()) > 0 && (await pushLoc.first().isVisible()) && !notified2faPush) {
+        notified2faPush = true;
+        deadline = Math.min(deadline, Date.now() + TWO_FA_TIMEOUT_MS);
+        storeAuthAttempt(attemptId, { status: "2fa_required", mode: "push", timeoutSeconds: 40 });
+        sendEvent({
+          type: "2FA_REQUIRED",
+          mode: "push",
+          code: "אשר בנייד",
+          timeoutSeconds: 40,
+          attemptId
+        });
+        await page.waitForTimeout(1200);
+        continue;
+      }
+
+      // H. OTP Input (#idTxtBx_SAOTCC_OTC)
+      const otcLoc = page.locator("#idTxtBx_SAOTCC_OTC");
+      if ((await otcLoc.count()) > 0 && (await otcLoc.first().isVisible()) && !otpSubmitted) {
+        if (otpCode) {
+          otpSubmitted = true;
+          await otcLoc.first().fill(otpCode);
+          const submitBtn = page.locator("#idSubmit_SAOTCC_Continue");
+          if ((await submitBtn.count()) > 0) {
+            await submitBtn.first().click();
+          }
+          await page.waitForTimeout(1800);
+          continue;
+        } else {
+          sendEvent({
+            type: "OTP_REQUIRED",
+            message: "חשבונך דורש קוד אימות בן 6 ספרות (OTP). הזן את הקוד בחלונית ההתחברות."
+          });
+          res.end();
+          return;
+        }
+      }
+
+      // I. "Stay signed in?" KMSI prompt
+      const kmsiLoc = page.locator("#kmsiTitle, #KmsiCheckboxField, input[name='DontShowAgain']");
+      const stayBtn = page.locator("#idSIButton9");
+      if ((await kmsiLoc.count()) > 0 && (await kmsiLoc.first().isVisible()) && (await stayBtn.count()) > 0 && !kmsiAccepted) {
+        kmsiAccepted = true;
+        const chk = page.locator("#KmsiCheckboxField, input[name='DontShowAgain']");
+        try {
+          if ((await chk.count()) > 0 && (await chk.first().isVisible()) && !(await chk.first().isChecked())) {
+            await chk.first().check();
+          }
+        } catch {
+          // ignore
+        }
+        await stayBtn.first().click();
+        await page.waitForTimeout(1800);
+        continue;
+      }
+
+      await page.waitForTimeout(1000);
+    }
+
+    throw new Error("תם הזמן לאישור האימות הדו-שלבי (40 שניות). אנא נסה שנית.");
+  } catch (err) {
+    const message = err?.message || String(err);
+    storeAuthAttempt(attemptId, { status: "error", error: message });
+    sendEvent({ type: "ERROR", error: message });
+    if (!clientClosed) {
+      res.end();
+    }
+  } finally {
+    clearInterval(keepAliveTimer);
+    if (browser) {
+      try {
+        await browser.close();
+      } catch {
+        // ignore close error
+      }
+    }
+  }
+}

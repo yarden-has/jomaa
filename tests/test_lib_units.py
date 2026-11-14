@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
@@ -5,21 +6,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def strip_es_syntax(js_code: str) -> str:
-    lines = []
-    for line in js_code.splitlines():
-        s = line.strip()
-        if s.startswith("import "):
-            continue
-        if s.startswith("export async function "):
-            line = line.replace("export async function ", "async function ", 1)
-        elif s.startswith("export function "):
-            line = line.replace("export function ", "function ", 1)
-        elif s.startswith("export const "):
-            line = line.replace("export const ", "const ", 1)
-        elif s.startswith("export default "):
-            line = line.replace("export default ", "", 1)
-        lines.append(line)
-    return "\n".join(lines)
+    js_code = re.sub(r"^\s*import\s+[\s\S]*?from\s+['\"][^'\"]+['\"];?\s*$", "", js_code, flags=re.M)
+    js_code = re.sub(r"^\s*export\s+default\s+", "", js_code, flags=re.M)
+    js_code = re.sub(r"^\s*export\s+(async\s+function|function|const|let|var)\s+", r"\1 ", js_code, flags=re.M)
+    return js_code
 
 
 def run_js_module_test(module_paths: list[Path], script_body: str):
@@ -212,8 +202,148 @@ def test_html_parsers():
     assert hw08["due_timestamp"] is None
 
 
+def test_serverless_handlers():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "auth.js",
+            ROOT / "api" / "moodle.js",
+            ROOT / "api" / "webwork.js",
+        ],
+        """
+        // 1. Test auth attemptStore mobile app-switch recovery (GET /api/auth?attemptId=...)
+        storeAuthAttempt("att-123", {
+            status: "completed",
+            cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }]
+        });
+        const recovered1 = consumeAuthAttempt("att-123");
+        const recovered2 = consumeAuthAttempt("att-123"); // Should be deleted after consumption!
+
+        // 2. Test Moodle sync orchestration with mocked fetch
+        const mockFetchMoodle = async (url, opts) => {
+            const u = String(url);
+            if (u.endsWith("/my/")) {
+                return {
+                    url: "https://moodle26.technion.ac.il/my/",
+                    headers: { getSetCookie: () => [] },
+                    text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk99"}};</script></body>'
+                };
+            }
+            if (u.includes("core_calendar_get_action_events_by_timesort")) {
+                return {
+                    json: async () => ([{
+                        error: false,
+                        data: {
+                            events: [{
+                                id: 10,
+                                modulename: "assign",
+                                name: "יש להגיש תרגיל 1",
+                                activityname: "תרגיל פתוח 1",
+                                timesort: 1794520740,
+                                overdue: false,
+                                course: { id: 601, fullname: "חדו\\"א 1ת - 01040012" },
+                                action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=95198" }
+                            }]
+                        }
+                    }])
+                };
+            }
+            if (u.includes("core_course_get_enrolled_courses_by_timeline_classification")) {
+                return {
+                    json: async () => ([{
+                        error: false,
+                        data: {
+                            courses: [{
+                                id: 601,
+                                fullname: "חדו\\"א 1ת - 01040012",
+                                viewurl: "https://moodle26.technion.ac.il/course/view.php?id=601"
+                            }]
+                        }
+                    }])
+                };
+            }
+            if (u.includes("/course/view.php?id=601")) {
+                return {
+                    text: async () => `
+                      <ul>
+                        <li class="activity">
+                          <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=68545">
+                            <span class="instancename">WeBWorK</span>
+                          </a>
+                        </li>
+                        <li class="activity">
+                          <a href="https://moodle26.technion.ac.il/mod/assign/view.php?id=95198">
+                            <span class="instancename">תרגיל פתוח 1</span>
+                          </a>
+                          <div data-region="activity-dates">
+                            נפתח: יום שלישי, 3 נובמבר 2026, 12:00 AM מסתיים: יום חמישי, 12 נובמבר 2026, 11:59 PM
+                          </div>
+                        </li>
+                      </ul>
+                    `
+                };
+            }
+            return { text: async () => "" };
+        };
+
+        const moodleResult = await executeMoodleSync({
+            cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+            moodleUrl: "https://moodle26.technion.ac.il",
+            fetchImpl: mockFetchMoodle,
+            nowTs: 1794000000
+        });
+
+        // 3. Test WeBWorK LTI launch + Sets & Grades orchestration
+        const mockFetchWw = async (url, opts) => {
+            const u = String(url);
+            if (u.includes("/mod/lti/launch.php")) {
+                return {
+                    url: u,
+                    headers: { getSetCookie: () => [] },
+                    text: async () => '<form action="https://webwork.technion.ac.il/webwork2/01040012_2627a/" method="POST"><input name="key" value="k1"/></form>'
+                };
+            }
+            if (u.includes("/grades")) {
+                return {
+                    url: u,
+                    headers: { getSetCookie: () => [] },
+                    text: async () => '<div class="grade-item"><div class="grade-item-title"><h3>HW01</h3></div><div class="display-grade">100%</div><table class="problem-table"><caption>Score: 5 out of 5</caption></table></div>'
+                };
+            }
+            return {
+                url: "https://webwork.technion.ac.il/webwork2/01040012_2627a/?effectiveUser=s",
+                headers: { getSetCookie: () => ["WeBWorKCourseAuthen=ww1; Path=/"] },
+                text: async () => '<div id="set-list-container"><ol class="list-group"><li class="list-group-item" data-set-status="open"><div dir="ltr"><a href="/webwork2/01040012_2627a/HW01">HW01</a></div><div class="font-sm">Open. Due 08.11.2026 @ 23:59.</div></li></ol></div>'
+            };
+        };
+
+        const wwResult = await executeWebworkSync({
+            cookies: moodleResult.cookies,
+            link: moodleResult.webworkLinks[0],
+            fetchImpl: mockFetchWw,
+            nowTs: 1794000000
+        });
+
+        return { recovered1, recovered2, moodleResult, wwResult };
+        """,
+    )
+    assert res["recovered1"]["status"] == "completed"
+    assert res["recovered2"]["status"] == "not_found"
+    assert len(res["moodleResult"]["assignments"]) == 1
+    # Timeline assignment enriched with start_timestamp from course page!
+    assert res["moodleResult"]["assignments"][0]["start_timestamp"] is not None
+    assert len(res["moodleResult"]["webworkLinks"]) == 1
+    assert len(res["wwResult"]["assignments"]) == 1
+    assert res["wwResult"]["assignments"][0]["completed"] is True
+    assert res["wwResult"]["assignments"][0]["course_key"] == "01040012"
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
     test_html_parsers()
     print("PASS: test_html_parsers")
+    test_serverless_handlers()
+    print("PASS: test_serverless_handlers")
