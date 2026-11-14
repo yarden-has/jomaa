@@ -39,12 +39,12 @@
     <!-- Ultra-Compact Filter Bar: Status/Count Chips + Inline Selects -->
     <section class="compact-filter-bar" aria-label="סינון מטלות">
       <div class="status-chips-row" role="group" aria-label="סינון לפי סטטוס ומצב פתיחה">
-        <button type="button" class="chip active" data-chip="all">
-          <span>הכל</span>
-          <span class="chip-count" id="countAll">0</span>
+        <button type="button" class="chip active" data-chip="active">
+          <span>פעילות</span>
+          <span class="chip-count" id="countActive">0</span>
         </button>
         <button type="button" class="chip" data-chip="open_incomplete">
-          <span>פתוחות</span>
+          <span>ללא הגשה</span>
           <span class="chip-count" id="countOpen">0</span>
         </button>
         <button type="button" class="chip" data-chip="not_open">
@@ -54,6 +54,10 @@
         <button type="button" class="chip" data-chip="completed">
           <span>הושלמו</span>
           <span class="chip-count" id="countCompleted">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="all">
+          <span>הכל</span>
+          <span class="chip-count" id="countAll">0</span>
         </button>
       </div>
 

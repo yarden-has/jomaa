@@ -72,6 +72,27 @@ def test_frontend_desktop_and_mobile():
     mock_ww_payload = {
         "assignments": [
             {
+                "id": "webwork:01040012_2627a:HW00",
+                "source": "WeBWorK",
+                "course_key": "01040012",
+                "moodle_course_id": 601,
+                "webwork_course_id": "01040012_2627a",
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "title": "HW00 - Past Due Completed",
+                "module": "webwork_set",
+                "open_state": "open",
+                "start_timestamp": 1700000000,
+                "start_iso": "2023-11-14T22:13:20+02:00",
+                "due_timestamp": 1700500000,
+                "due_iso": "2023-11-20T17:06:40+02:00",
+                "completed": True,
+                "overdue": False,
+                "progress_text": "הושלם — 100% (10 out of 10)",
+                "raw_status": "Closed",
+                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW00",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
+            },
+            {
                 "id": "webwork:01040012_2627a:HW01",
                 "source": "WeBWorK",
                 "course_key": "01040012",
@@ -195,38 +216,53 @@ def test_frontend_desktop_and_mobile():
         assert course_cards.nth(0).get_attribute("data-expanded") == "true"
         assert course_cards.nth(1).get_attribute("data-expanded") == "true"
 
-        # Verify Calculus 1t card unifies both Moodle and WeBWorK tasks (4 tasks total: HW01, תרגיל פתוח 1, HW2, HW10)
+        # Verify DEFAULT filter ('active') hides completed tasks that are past due (HW00) AND tasks not open yet (HW2, HW10),
+        # while keeping open incomplete tasks (תרגיל פתוח 1) and completed tasks whose due date hasn't passed yet (HW01, גיליון 1)
         calc_rows = course_cards.nth(0).locator(".task-table tbody tr")
-        assert calc_rows.count() == 4
+        assert calc_rows.count() == 2
+        default_calc_text = course_cards.nth(0).inner_text()
+        assert "HW01" in default_calc_text
+        assert "תרגיל פתוח 1" in default_calc_text
+        assert "HW00" not in default_calc_text
+        assert "HW2" not in default_calc_text
+        assert "HW10" not in default_calc_text
 
-        # Verify default sort is End Date ('due' asc) -> HW01 (15/11), תרגיל פתוח 1 (16/11), and null due dates last with natural tie-breaker (HW2 before HW10!)
-        assert "HW01" in calc_rows.nth(0).inner_text()
-        assert "HW2" in calc_rows.nth(2).inner_text()
-        assert "HW10" in calc_rows.nth(3).inner_text()
-        assert "טרם נפתח" in calc_rows.nth(2).inner_text()
+        # Switch to 'all' chip to verify all 5 Calculus tasks (HW00, HW01, תרגיל פתוח 1, HW2, HW10)
+        page.locator('.chip[data-chip="all"]').click()
+        assert calc_rows.count() == 5
 
-        # Verify natural numeric sorting by Name ('title' asc) -> HW01 before HW2 before HW10!
+        # Verify default sort is End Date ('due' asc) -> HW00 (2023), HW01 (15/11), תרגיל פתוח 1 (16/11), and null due dates last with natural tie-breaker (HW2 before HW10!)
+        assert "HW00" in calc_rows.nth(0).inner_text()
+        assert "HW01" in calc_rows.nth(1).inner_text()
+        assert "HW2" in calc_rows.nth(3).inner_text()
+        assert "HW10" in calc_rows.nth(4).inner_text()
+        assert "טרם נפתח" in calc_rows.nth(3).inner_text()
+
+        # Verify natural numeric sorting by Name ('title' asc) -> HW00 before HW01 before HW2 before HW10!
         course_cards.nth(0).locator(".course-sort-select").select_option("title")
         row_texts = [calc_rows.nth(i).inner_text() for i in range(calc_rows.count())]
+        idx_hw00 = next(i for i, txt in enumerate(row_texts) if "HW00" in txt)
         idx_hw01 = next(i for i, txt in enumerate(row_texts) if "HW01" in txt)
         idx_hw2 = next(i for i, txt in enumerate(row_texts) if "HW2" in txt)
         idx_hw10 = next(i for i, txt in enumerate(row_texts) if "HW10" in txt)
-        assert idx_hw01 < idx_hw2 < idx_hw10, f"Expected HW01 < HW2 < HW10, got: {row_texts}"
+        assert idx_hw00 < idx_hw01 < idx_hw2 < idx_hw10, f"Expected HW00 < HW01 < HW2 < HW10, got: {row_texts}"
 
         # Verify per-course sorting by Status ('status' asc -> Open incomplete first, then Not Open, then Completed)
         course_cards.nth(0).locator(".course-sort-select").select_option("status")
         assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
         assert "HW2" in calc_rows.nth(1).inner_text()
         assert "HW10" in calc_rows.nth(2).inner_text()
-        assert "HW01" in calc_rows.nth(3).inner_text()
+        assert "HW00" in calc_rows.nth(3).inner_text()
+        assert "HW01" in calc_rows.nth(4).inner_text()
 
         # Verify Review Focus #5: sorting by 'due' in DESCENDING order still keeps null due_timestamp (HW2, HW10) last!
         course_cards.nth(0).locator(".course-sort-select").select_option("due")
         course_cards.nth(0).locator(".course-sort-dir-btn").click()
         assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
         assert "HW01" in calc_rows.nth(1).inner_text()
-        assert "HW2" in calc_rows.nth(2).inner_text()
-        assert "HW10" in calc_rows.nth(3).inner_text()
+        assert "HW00" in calc_rows.nth(2).inner_text()
+        assert "HW2" in calc_rows.nth(3).inner_text()
+        assert "HW10" in calc_rows.nth(4).inner_text()
 
         # Verify status chip filtering ('not_open' -> HW2 and HW10 remain)
         page.locator('.chip[data-chip="not_open"]').click()
@@ -234,8 +270,8 @@ def test_frontend_desktop_and_mobile():
         assert page.locator(".task-table tbody tr").count() == 2
         assert "HW2" in page.locator(".task-table tbody tr").first.inner_text()
 
-        # Reset chip to 'all'
-        page.locator('.chip[data-chip="all"]').click()
+        # Reset chip to 'active' (default)
+        page.locator('.chip[data-chip="active"]').click()
         assert page.locator(".course-card").count() == 2
 
         # Verify XSS escaping & submitted task future due date display:
