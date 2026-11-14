@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>ריכוז מטלות — הטכניון</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <h1 class="brand-title">ריכוז מטלות — הטכניון</h1>
+        <p class="brand-subtitle">
+          <span id="userStatusText">לא מחובר</span>
+          <span>·</span>
+          <span id="lastSyncedText">טרם סונכרן</span>
+        </p>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="btn btn-primary" id="syncNowBtn">סנכרן עכשיו</button>
+        <button type="button" class="btn btn-ghost" id="themeToggleBtn">ערכת נושא</button>
+        <button type="button" class="btn btn-ghost" id="openAuthModalBtn">התחברות</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <div class="sync-banner" id="syncBanner" data-visible="false" role="status" aria-live="polite">
+      <span id="syncBannerText">מסנכרן נתונים...</span>
+    </div>
+
+    <div class="error-banner" id="errorBanner" data-visible="false" role="alert"></div>
+
+    <!-- Ultra-Compact Filter Bar: Status/Count Chips + Inline Selects -->
+    <section class="compact-filter-bar" aria-label="סינון מטלות">
+      <div class="status-chips-row" role="group" aria-label="סינון לפי סטטוס ומצב פתיחה">
+        <button type="button" class="chip active" data-chip="all">
+          <span>הכל</span>
+          <span class="chip-count" id="countAll">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="open_incomplete">
+          <span>פתוחות</span>
+          <span class="chip-count" id="countOpen">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="not_open">
+          <span>טרם נפתחו</span>
+          <span class="chip-count" id="countNotOpen">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="completed">
+          <span>הושלמו</span>
+          <span class="chip-count" id="countCompleted">0</span>
+        </button>
+      </div>
+
+      <div class="compact-selects-row">
+        <select id="courseFilter" class="compact-select" aria-label="סינון לפי קורס">
+          <option value="all">קורס: הכל</option>
+        </select>
+
+        <select id="dueFilter" class="compact-select" aria-label="סינון לפי תאריך סיום">
+          <option value="all">סיום: הכל</option>
+          <option value="72h">סיום: ב-72 שעות</option>
+          <option value="7d">סיום: בשבוע הקרוב</option>
+          <option value="custom">סיום: עד תאריך...</option>
+        </select>
+
+        <input type="date" id="customDueDate" class="compact-date-input" aria-label="בחר תאריך סיום מקסימלי" hidden />
+      </div>
+    </section>
+
+    <!-- Course Cards Stack (All Expanded by Default) -->
+    <div class="courses-stack" id="coursesContainer">
+      <div class="empty-state-card">
+        <p style="margin: 0 0 12px; font-weight: 600;">לחץ על "סנכרן עכשיו" כדי לטעון את המטלות מ-Moodle ומ-WeBWorK.</p>
+        <p style="margin: 0; font-size: 0.86rem;">פרטי ההתחברות והעוגיות נשמרים בדפדפן שלך בלבד ואינם נשמרים בשום שרת.</p>
+      </div>
+    </div>
+  </main>
+
+  <!-- Login & 40-Second 2FA Modal -->
+  <div class="modal-backdrop" id="authModal" data-open="false">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
+      <!-- View 1: Credentials Form -->
+      <div id="authCredentialsView">
+        <h2 class="modal-title" id="authModalTitle">התחברות לחשבון הטכניון (SSO)</h2>
+        <p class="modal-desc">
+          ההתחברות מתבצעת ישירות מול Microsoft Entra ID. עוגיות החיבור נשמרות ב-<code>localStorage</code> במכשירך בלבד, כך שאימות דו-שלבי (2FA) יידרש רק אחת לכמה שבועות.
+        </p>
+
+        <div class="error-banner" id="authModalError" data-visible="false"></div>
+
+        <form id="authForm">
+          <div class="form-field">
+            <label for="techEmailInput">אימייל טכניון</label>
+            <input
+              type="email"
+              id="techEmailInput"
+              class="form-input mono-num"
+              placeholder="user@campus.technion.ac.il"
+              autocomplete="username"
+              required
+            />
+          </div>
+
+          <div class="form-field">
+            <label for="techPasswordInput">סיסמה</label>
+            <input
+              type="password"
+              id="techPasswordInput"
+              class="form-input"
+               autocomplete="current-password"
+              required
+            />
+          </div>
+
+          <div class="form-field" id="otpFieldWrap" hidden>
+            <label for="techOtpInput">קוד אימות חד-פעמי (6 ספרות — אם נדרש)</label>
+            <input
+              type="text"
+              id="techOtpInput"
+              class="form-input mono-num"
+              inputmode="numeric"
+              pattern="[0-9]*"
+              maxlength="6"
+              placeholder="123456"
+            />
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="rememberCredsCheckbox" checked />
+            <span>שמור פרטים מוצפנים בדפדפן זה לחידוש אוטומטי</span>
+          </label>
+
+          <div style="display: flex; gap: 10px; justify-content: flex-end;">
+            <button type="button" class="btn btn-secondary" id="closeAuthModalBtn">ביטול</button>
+            <button type="submit" class="btn btn-accent" id="submitAuthBtn">התחבר וסנכרן</button>
+          </div>
+        </form>
+      </div>
+
+      <!-- View 2: 40-Second 2FA Matching Number View -->
+      <div id="auth2faView" hidden style="text-align: center;">
+        <h2 class="modal-title">אישור כניסה ב-Microsoft Authenticator</h2>
+        <p class="modal-desc" id="auth2faDesc">
+          פתח את אפליקציית Microsoft Authenticator בטלפון ואשר את המספר הבא:
+        </p>
+        <div class="code-box" id="auth2faCodeBox">--</div>
+        <div style="margin-bottom: 10px;">
+          <button type="button" class="btn btn-secondary" id="copy2faCodeBtn">העתק קוד</button>
+        </div>
+        <div class="countdown-track">
+          <div class="countdown-fill" id="auth2faCountdownFill"></div>
+        </div>
+        <p style="margin: 0 0 16px; font-size: 0.84rem; color: var(--text-muted);">
+          זמן נותר לאישור: <span class="mono-num" id="auth2faTimerText">40s / 40s</span>
+        </p>
+        <button type="button" class="btn btn-secondary" style="width: 100%;" id="cancel2faBtn">ביטול</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

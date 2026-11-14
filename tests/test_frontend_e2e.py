@@ -1,0 +1,220 @@
+import json
+from pathlib import Path
+from playwright.sync_api import Route, sync_playwright
+
+ROOT = Path(__file__).resolve().parents[1]
+INDEX_HTML = ROOT / "public" / "index.html"
+
+
+def test_frontend_desktop_and_mobile():
+    assert INDEX_HTML.exists(), f"Missing {INDEX_HTML}"
+
+    mock_moodle_payload = {
+        "courses": [
+            {"id": 601, "course_key": "01040012", "fullname": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012"},
+            {"id": 615, "course_key": "01040064", "fullname": "אלגברה 1מ1 - חורף - 01040064"},
+        ],
+        "assignments": [
+            {
+                "id": "moodle:95198",
+                "source": "Moodle",
+                "course_key": "01040012",
+                "moodle_course_id": 601,
+                "webwork_course_id": None,
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "title": "תרגיל פתוח 1 — גבולות",
+                "module": "assign",
+                "open_state": "open",
+                "start_timestamp": 1793664000,
+                "start_iso": "2026-11-03T00:00:00+02:00",
+                "due_timestamp": 1794866340,
+                "due_iso": "2026-11-16T23:59:00+02:00",
+                "completed": False,
+                "overdue": False,
+                "progress_text": "פתוח להגשה",
+                "raw_status": "Open",
+                "url": "https://moodle26.technion.ac.il/mod/assign/view.php?id=95198",
+            },
+            {
+                "id": "moodle:29806",
+                "source": "Moodle",
+                "course_key": "01040064",
+                "moodle_course_id": 615,
+                "webwork_course_id": None,
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "title": "גיליון 1 — מספרים מרוכבים",
+                "module": "assign",
+                "open_state": "open",
+                "start_timestamp": 1793772000,
+                "start_iso": "2026-11-04T08:00:00+02:00",
+                "due_timestamp": 1795211940,
+                "due_iso": "2026-11-20T23:59:00+02:00",
+                "completed": True,
+                "overdue": False,
+                "progress_text": "הושלם (הוגש)",
+                "raw_status": "Submitted",
+                "url": "https://moodle26.technion.ac.il/mod/assign/view.php?id=29806",
+            },
+        ],
+        "webworkLinks": [
+            {
+                "course_id": 601,
+                "course_key": "01040012",
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "url": "https://moodle26.technion.ac.il/mod/lti/view.php?id=68545",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
+                "type": "lti",
+            }
+        ],
+        "cookies": [{"name": "MoodleSession", "value": "valid123", "domain": "moodle26.technion.ac.il", "path": "/"}],
+    }
+
+    mock_ww_payload = {
+        "assignments": [
+            {
+                "id": "webwork:01040012_2627a:HW01",
+                "source": "WeBWorK",
+                "course_key": "01040012",
+                "moodle_course_id": 601,
+                "webwork_course_id": "01040012_2627a",
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "title": "HW01",
+                "module": "webwork_set",
+                "open_state": "open",
+                "start_timestamp": 1793505600,
+                "start_iso": "2026-11-01T06:00:00+02:00",
+                "due_timestamp": 1794780000,
+                "due_iso": "2026-11-15T23:59:00+02:00",
+                "completed": True,
+                "overdue": False,
+                "progress_text": "הושלם — 100% (10 out of 10)",
+                "raw_status": "Open",
+                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW01",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
+            },
+            {
+                "id": "webwork:01040012_2627a:HW04",
+                "source": "WeBWorK",
+                "course_key": "01040012",
+                "moodle_course_id": 601,
+                "webwork_course_id": "01040012_2627a",
+                "course_name": "חשבון דיפרנציאלי ואינטגרלי 1ת' - חורף - 01040012",
+                "title": "HW04",
+                "module": "webwork_set",
+                "open_state": "not_open",
+                "start_timestamp": 1795579200,
+                "start_iso": "2026-11-25T06:00:00+02:00",
+                "due_timestamp": None,
+                "due_iso": None,
+                "completed": False,
+                "overdue": False,
+                "progress_text": "טרם נפתח",
+                "raw_status": "ייפתח ב-25.11.2026 @ 06:00.",
+                "url": "https://webwork.technion.ac.il/webwork2/01040012_2627a/HW04",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545",
+            },
+        ],
+        "cookies": mock_moodle_payload["cookies"],
+    }
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(channel="msedge", headless=True)
+
+        # 1. Desktop Viewport Verification (1360x900)
+        page = browser.new_page(viewport={"width": 1360, "height": 900})
+
+        def handle_route(route: Route):
+            url = route.request.url
+            if url.endswith("/public/") or url.endswith("/index.html"):
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=INDEX_HTML.read_text(encoding="utf-8"))
+            elif url.endswith("/styles.css"):
+                route.fulfill(status=200, content_type="text/css; charset=utf-8", body=(ROOT / "public" / "styles.css").read_text(encoding="utf-8"))
+            elif url.endswith("/app.js"):
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=(ROOT / "public" / "app.js").read_text(encoding="utf-8"))
+            elif "/api/moodle" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_moodle_payload))
+            elif "/api/webwork" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_ww_payload))
+            elif "/api/auth" in url:
+                if route.request.method == "GET":
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"status": "completed", "cookies": mock_moodle_payload["cookies"]}),
+                    )
+                else:
+                    sse_body = (
+                        'data: {"type":"2FA_REQUIRED","mode":"number_match","code":"42","timeoutSeconds":40,"attemptId":"att-test"}\n\n'
+                        'data: {"type":"SUCCESS","cookies":[{"name":"MoodleSession","value":"valid123","domain":"moodle26.technion.ac.il","path":"/"}]}\n\n'
+                    )
+                    route.fulfill(status=200, content_type="text/event-stream", body=sse_body)
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.goto("http://localhost:3000/index.html", wait_until="domcontentloaded")
+
+        # Click "סנכרן עכשיו" and verify Moodle + WeBWorK sync populates 2 expanded course cards
+        page.locator("#syncNowBtn").click()
+        page.wait_for_selector(".course-card", timeout=5000)
+
+        course_cards = page.locator(".course-card")
+        assert course_cards.count() == 2
+        # Verify all course cards start expanded
+        assert course_cards.nth(0).get_attribute("data-expanded") == "true"
+        assert course_cards.nth(1).get_attribute("data-expanded") == "true"
+
+        # Verify Calculus 1t card unifies both Moodle and WeBWorK tasks (3 tasks total: HW01, תרגיל פתוח 1, HW04)
+        calc_rows = course_cards.nth(0).locator(".task-table tbody tr")
+        assert calc_rows.count() == 3
+
+        # Verify default sort is End Date ('due' asc) -> HW01 (15/11), תרגיל פתוח 1 (16/11), HW04 (null due date last!)
+        assert "HW01" in calc_rows.nth(0).inner_text()
+        assert "HW04" in calc_rows.nth(2).inner_text()
+        assert "טרם נפתח" in calc_rows.nth(2).inner_text()
+
+        # Verify per-course sorting by Status ('status' asc -> Open incomplete first, then Not Open, then Completed)
+        course_cards.nth(0).locator(".course-sort-select").select_option("status")
+        assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
+        assert "HW04" in calc_rows.nth(1).inner_text()
+        assert "HW01" in calc_rows.nth(2).inner_text()
+
+        # Verify Review Focus #5: sorting by 'due' in DESCENDING order still keeps null due_timestamp (HW04) last!
+        course_cards.nth(0).locator(".course-sort-select").select_option("due")
+        course_cards.nth(0).locator(".course-sort-dir-btn").click()
+        assert "תרגיל פתוח 1" in calc_rows.nth(0).inner_text()
+        assert "HW01" in calc_rows.nth(1).inner_text()
+        assert "HW04" in calc_rows.nth(2).inner_text()
+
+        # Verify status chip filtering ('not_open' -> only HW04 remains)
+        page.locator('.chip[data-chip="not_open"]').click()
+        assert page.locator(".course-card").count() == 1
+        assert page.locator(".task-table tbody tr").count() == 1
+        assert "HW04" in page.locator(".task-table tbody tr").first.inner_text()
+
+        # Reset chip to 'all'
+        page.locator('.chip[data-chip="all"]').click()
+        assert page.locator(".course-card").count() == 2
+
+        # 2. Mobile Smartphone Viewport Verification (390x844 — iOS/Android)
+        page.set_viewport_size({"width": 390, "height": 844})
+        page.wait_for_timeout(150)
+
+        # Verify no horizontal overflow on mobile
+        scroll_width = page.evaluate("() => document.documentElement.scrollWidth")
+        assert scroll_width <= 390, f"Horizontal overflow on mobile: {scroll_width}px"
+
+        # Verify table is hidden and stacked mobile task cards are visible
+        assert page.locator(".task-table").first.is_visible() is False
+        assert page.locator(".mobile-task-list").first.is_visible() is True
+
+        # Verify inputs/selects have font-size >= 16px on mobile to prevent iOS Safari auto-zoom
+        select_font_size = page.locator("#courseFilter").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
+        assert select_font_size >= 16.0
+
+        browser.close()
+
+
+if __name__ == "__main__":
+    test_frontend_desktop_and_mobile()
+    print("PASS: test_frontend_desktop_and_mobile")

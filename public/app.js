@@ -1,0 +1,888 @@
+const STORAGE_KEYS = {
+  COOKIES: "technion_session_cookies_v1",
+  CACHE: "technion_assignments_cache_v1",
+  GUARD: "technion_login_guard_v1",
+  CREDS: "technion_local_creds_v1",
+  THEME: "technion_theme_v1"
+};
+
+const SSO_COOLDOWN_MS = 60_000;
+
+let state = {
+  courses: [],
+  assignments: [],
+  fetchedAt: null,
+  userEmail: "",
+  activeStatusChip: "all",
+  courseFilter: "all",
+  dueFilter: "all",
+  customDueDate: "",
+  courseSort: {}, // { [course_key]: { field: 'due'|'title'|'source'|'status'|'start', dir: 'asc'|'desc' } }
+  courseExpanded: {}, // { [course_key]: boolean } — defaults to true
+  activeAttemptId: null,
+  twoFaCountdownInterval: null
+};
+
+// --- Storage Helpers ---
+
+function loadJson(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJson(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+async function sha256Hex(text) {
+  const data = new TextEncoder().encode(text);
+  if (globalThis.crypto?.subtle) {
+    const hashBuf = await globalThis.crypto.subtle.digest("SHA-256", data);
+    return Array.from(new Uint8Array(hashBuf))
+      .map(b => b.toString(16).padStart(2, "0"))
+      .join("");
+  }
+  // Fallback simple hash if Web Crypto unavailable in non-HTTPS test context
+  let h = 0;
+  for (let i = 0; i < text.length; i++) {
+    h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
+  }
+  return String(h >>> 0);
+}
+
+async function encryptLocalCreds(email, password) {
+  if (!globalThis.crypto?.subtle) {
+    return { email, enc: btoa(encodeURIComponent(password)), fallback: true };
+  }
+  const keyMaterial = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(`technion-local-key:${location.origin}`),
+    { name: "PBKDF2" },
+    false,
+    ["deriveKey"]
+  );
+  const key = await crypto.subtle.deriveKey(
+    {
+      name: "PBKDF2",
+      salt: new TextEncoder().encode("technion-assignments-salt-v1"),
+      iterations: 10000,
+      hash: "SHA-256"
+    },
+    keyMaterial,
+    { name: "AES-GCM", length: 256 },
+    false,
+    ["encrypt", "decrypt"]
+  );
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipherBuf = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    key,
+    new TextEncoder().encode(password)
+  );
+  return {
+    email,
+    iv: Array.from(iv),
+    cipher: Array.from(new Uint8Array(cipherBuf))
+  };
+}
+
+async function decryptLocalCreds(stored) {
+  if (!stored || !stored.email) return null;
+  if (stored.fallback && stored.enc) {
+    return { email: stored.email, password: decodeURIComponent(atob(stored.enc)) };
+  }
+  if (!globalThis.crypto?.subtle || !Array.isArray(stored.iv) || !Array.isArray(stored.cipher)) {
+    return { email: stored.email, password: "" };
+  }
+  try {
+    const keyMaterial = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(`technion-local-key:${location.origin}`),
+      { name: "PBKDF2" },
+      false,
+      ["deriveKey"]
+    );
+    const key = await crypto.subtle.deriveKey(
+      {
+        name: "PBKDF2",
+        salt: new TextEncoder().encode("technion-assignments-salt-v1"),
+        iterations: 10000,
+        hash: "SHA-256"
+      },
+      keyMaterial,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: new Uint8Array(stored.iv) },
+      key,
+      new Uint8Array(stored.cipher)
+    );
+    return { email: stored.email, password: new TextDecoder().decode(plainBuf) };
+  } catch {
+    return { email: stored.email, password: "" };
+  }
+}
+
+// --- Theme Management ---
+
+function initTheme() {
+  const saved = localStorage.getItem(STORAGE_KEYS.THEME);
+  const prefersDark = globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+  const theme = saved || (prefersDark ? "dark" : "light");
+  document.documentElement.setAttribute("data-theme", theme);
+}
+
+function toggleTheme() {
+  const curr = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  const next = curr === "dark" ? "light" : "dark";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem(STORAGE_KEYS.THEME, next);
+  } catch {
+    // ignore
+  }
+}
+
+// --- Formatting & Grouping Helpers ---
+
+function formatTimestampDisplay(ts, isFutureOpenState = false, isDueColumn = false) {
+  if (!ts) {
+    return isDueColumn && isFutureOpenState ? "— (טרם פורסם)" : "—";
+  }
+  const d = new Date(ts * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function isLtrString(str) {
+  const s = String(str || "").trim();
+  return /^[A-Za-z0-9_.\-\s()]+$/.test(s);
+}
+
+function isDueWithinHours(task, hours, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!task.due_timestamp || task.completed || task.open_state === "not_open") return false;
+  const diff = task.due_timestamp - nowSec;
+  return diff >= -86400 && diff <= hours * 3600;
+}
+
+function getStatusRank(task) {
+  // 1: Open & incomplete, 2: Not opened yet, 3: Completed
+  if (task.completed) return 3;
+  if (task.open_state === "not_open") return 2;
+  return 1;
+}
+
+function getStatusBadgeClass(task, nowSec) {
+  if (task.completed) return "badge badge-done";
+  if (task.open_state === "not_open") return "badge badge-future";
+  if (task.overdue || isDueWithinHours(task, 72, nowSec)) return "badge badge-urgent";
+  return "badge badge-open";
+}
+
+function getSourceBadgeHtml(source) {
+  return source === "WeBWorK"
+    ? '<span class="badge badge-source-ww">WeBWorK</span>'
+    : '<span class="badge badge-source-moodle">Moodle</span>';
+}
+
+function formatDateCellHtml(displayStr) {
+  if (displayStr === "—" || displayStr.includes("טרם")) {
+    return `<span style="color: var(--text-muted); font-size: 0.85rem;">${displayStr}</span>`;
+  }
+  return `<span class="mono-num">${displayStr}</span>`;
+}
+
+// --- Sorting & Filtering ---
+
+function sortCourseTasks(tasks, courseKey) {
+  const sortCfg = state.courseSort[courseKey] || { field: "due", dir: "asc" };
+  const mult = sortCfg.dir === "asc" ? 1 : -1;
+
+  return [...tasks].sort((a, b) => {
+    let cmp = 0;
+    if (sortCfg.field === "title") {
+      cmp = String(a.title || "").localeCompare(String(b.title || ""), "he");
+    } else if (sortCfg.field === "source") {
+      cmp = String(a.source || "").localeCompare(String(b.source || ""));
+    } else if (sortCfg.field === "status") {
+      cmp = getStatusRank(a) - getStatusRank(b);
+    } else if (sortCfg.field === "start") {
+      // Null start timestamps always go last regardless of asc/desc
+      if (a.start_timestamp === null && b.start_timestamp !== null) return 1;
+      if (a.start_timestamp !== null && b.start_timestamp === null) return -1;
+      cmp = (a.start_timestamp || 0) - (b.start_timestamp || 0);
+      return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+    } else {
+      // 'due' (End Date) — null due timestamps always go last regardless of asc/desc
+      if (a.due_timestamp === null && b.due_timestamp !== null) return 1;
+      if (a.due_timestamp !== null && b.due_timestamp === null) return -1;
+      const da = a.due_timestamp ?? a.start_timestamp ?? 0;
+      const db = b.due_timestamp ?? b.start_timestamp ?? 0;
+      cmp = da - db;
+      return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+    }
+    return cmp !== 0 ? cmp * mult : String(a.title || "").localeCompare(String(b.title || ""), "he");
+  });
+}
+
+function updateSummaryCounts() {
+  const all = state.assignments;
+  const openIncomplete = all.filter(t => t.open_state === "open" && !t.completed).length;
+  const notOpen = all.filter(t => t.open_state === "not_open").length;
+  const completed = all.filter(t => t.completed).length;
+
+  document.getElementById("countAll").textContent = String(all.length);
+  document.getElementById("countOpen").textContent = String(openIncomplete);
+  document.getElementById("countNotOpen").textContent = String(notOpen);
+  document.getElementById("countCompleted").textContent = String(completed);
+}
+
+function populateCourseFilterOptions(courseGroups) {
+  const select = document.getElementById("courseFilter");
+  const currentVal = state.courseFilter;
+  select.innerHTML = `<option value="all">קורס: הכל (${courseGroups.length})</option>`;
+  for (const g of courseGroups) {
+    const opt = document.createElement("option");
+    opt.value = g.course_key;
+    opt.textContent = `${g.course_name}`;
+    if (g.course_key === currentVal) opt.selected = true;
+    select.appendChild(opt);
+  }
+}
+
+function buildCourseGroups() {
+  const groupsMap = new Map();
+
+  for (const c of state.courses) {
+    const key = c.course_key || String(c.id);
+    if (!groupsMap.has(key)) {
+      groupsMap.set(key, {
+        course_key: key,
+        course_name: c.fullname || String(c.id),
+        tasks: []
+      });
+    }
+  }
+
+  for (const task of state.assignments) {
+    const key = task.course_key || String(task.moodle_course_id || task.webwork_course_id || "other");
+    if (!groupsMap.has(key)) {
+      groupsMap.set(key, {
+        course_key: key,
+        course_name: task.course_name || key,
+        tasks: []
+      });
+    }
+    const g = groupsMap.get(key);
+    // Prefer Hebrew course name if current group name is just an ID
+    if (task.course_name && /[א-ת]/.test(task.course_name) && !/[א-ת]/.test(g.course_name)) {
+      g.course_name = task.course_name;
+    }
+    g.tasks.push(task);
+  }
+
+  return Array.from(groupsMap.values()).filter(g => g.tasks.length > 0);
+}
+
+function renderDashboard() {
+  updateSummaryCounts();
+  const courseGroups = buildCourseGroups();
+  populateCourseFilterOptions(courseGroups);
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const customMaxSec = state.customDueDate
+    ? Math.floor(new Date(`${state.customDueDate}T23:59:59`).getTime() / 1000)
+    : null;
+
+  const container = document.getElementById("coursesContainer");
+  container.innerHTML = "";
+
+  let renderedCount = 0;
+
+  for (const group of courseGroups) {
+    if (state.courseFilter !== "all" && group.course_key !== state.courseFilter) {
+      continue;
+    }
+
+    const filteredTasks = group.tasks.filter((t) => {
+      // Status chip filter
+      if (state.activeStatusChip === "open_incomplete" && (t.open_state !== "open" || t.completed)) return false;
+      if (state.activeStatusChip === "not_open" && t.open_state !== "not_open") return false;
+      if (state.activeStatusChip === "completed" && !t.completed) return false;
+
+      // End Date filter
+      if (state.dueFilter === "72h" && !isDueWithinHours(t, 72, nowSec)) return false;
+      if (state.dueFilter === "7d" && !isDueWithinHours(t, 7 * 24, nowSec)) return false;
+      if (state.dueFilter === "custom" && customMaxSec !== null) {
+        if (!t.due_timestamp || t.due_timestamp > customMaxSec) return false;
+      }
+
+      return true;
+    });
+
+    if (filteredTasks.length === 0) continue;
+    renderedCount++;
+
+    if (!state.courseSort[group.course_key]) {
+      state.courseSort[group.course_key] = { field: "due", dir: "asc" };
+    }
+    if (state.courseExpanded[group.course_key] === undefined) {
+      state.courseExpanded[group.course_key] = true; // Start expanded per spec
+    }
+
+    const sortState = state.courseSort[group.course_key];
+    const dirArrow = sortState.dir === "asc" ? "▲" : "▼";
+    const sortedTasks = sortCourseTasks(filteredTasks, group.course_key);
+
+    const openCount = filteredTasks.filter(t => t.open_state === "open" && !t.completed).length;
+    const doneCount = filteredTasks.filter(t => t.completed).length;
+    const futureCount = filteredTasks.filter(t => t.open_state === "not_open").length;
+
+    const thButtonHtml = (fieldKey, label) => {
+      const isActive = sortState.field === fieldKey;
+      const icon = isActive ? dirArrow : "↕";
+      return `
+        <button type="button" class="th-sort-btn ${isActive ? "active" : ""}" data-sort-course="${group.course_key}" data-sort-field="${fieldKey}">
+          <span>${label}</span>
+          <span class="sort-indicator">${icon}</span>
+        </button>
+      `;
+    };
+
+    const rowsHtml = sortedTasks.map((t) => {
+      const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
+      const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
+      const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
+      const ltiLink = t.launch_url && t.launch_url !== t.url
+        ? `<a href="${t.launch_url}" target="_blank" rel="noopener" class="lti-helper-link" title="פתיחה ישירה דרך חיבור Moodle LTI">(כניסה דרך Moodle)</a>`
+        : "";
+      return `
+        <tr>
+          <td>
+            <div class="task-title-cell">
+              <a href="${t.url}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${t.title}</a>
+              ${ltiLink}
+            </div>
+          </td>
+          <td>${getSourceBadgeHtml(t.source)}</td>
+          <td>${formatDateCellHtml(startDisp)}</td>
+          <td>${formatDateCellHtml(dueDisp)}</td>
+          <td><span class="${getStatusBadgeClass(t, nowSec)}">${t.progress_text || "פתוח"}</span></td>
+        </tr>
+      `;
+    }).join("");
+
+    const mobileCardsHtml = sortedTasks.map((t) => {
+      const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
+      const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
+      const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
+      const primaryHref = t.launch_url || t.url;
+      return `
+        <div class="mobile-task-card">
+          <div class="mobile-task-top">
+            <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${t.title}</a>
+            ${getSourceBadgeHtml(t.source)}
+          </div>
+          <div class="mobile-dates-grid">
+            <div>
+              <span class="mobile-date-label">תאריך פתיחה</span>
+              ${formatDateCellHtml(startDisp)}
+            </div>
+            <div>
+              <span class="mobile-date-label">תאריך סיום</span>
+              ${formatDateCellHtml(dueDisp)}
+            </div>
+          </div>
+          <div>
+            <span class="${getStatusBadgeClass(t, nowSec)}">${t.progress_text || "פתוח"}</span>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    const section = document.createElement("section");
+    section.className = "course-card";
+    section.setAttribute("data-course-key", group.course_key);
+    section.setAttribute("data-expanded", state.courseExpanded[group.course_key] ? "true" : "false");
+    section.innerHTML = `
+      <div class="course-header-bar">
+        <button type="button" class="course-toggle-btn" data-toggle-course="${group.course_key}">
+          <span class="course-chevron">▼</span>
+          <h2 class="course-name">${group.course_name}</h2>
+          <span class="course-code-badge">${group.course_key}</span>
+        </button>
+
+        <div class="course-header-meta">
+          <div class="course-pills">
+            ${openCount ? `<span class="mini-pill badge-open">${openCount} פתוחות</span>` : ""}
+            ${doneCount ? `<span class="mini-pill badge-done">${doneCount} הושלמו</span>` : ""}
+            ${futureCount ? `<span class="mini-pill badge-future">${futureCount} טרם נפתחו</span>` : ""}
+          </div>
+
+          <div class="course-sort-group" aria-label="מיון מטלות בקורס">
+            <span class="course-sort-label">מיון:</span>
+            <select class="course-sort-select" aria-label="שדה מיון" data-sort-select="${group.course_key}">
+              <option value="due" ${sortState.field === "due" ? "selected" : ""}>תאריך סיום</option>
+              <option value="title" ${sortState.field === "title" ? "selected" : ""}>שם מטלה</option>
+              <option value="source" ${sortState.field === "source" ? "selected" : ""}>מקור</option>
+              <option value="status" ${sortState.field === "status" ? "selected" : ""}>סטטוס השלמה</option>
+              <option value="start" ${sortState.field === "start" ? "selected" : ""}>תאריך פתיחה</option>
+            </select>
+            <button type="button" class="course-sort-dir-btn" title="הפוך כיוון מיון" data-sort-dir="${group.course_key}">${dirArrow}</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="course-body">
+        <table class="task-table">
+          <thead>
+            <tr>
+              <th style="width: 34%;">${thButtonHtml("title", "מטלה")}</th>
+              <th style="width: 12%;">${thButtonHtml("source", "מקור")}</th>
+              <th style="width: 17%;">${thButtonHtml("start", "תאריך פתיחה")}</th>
+              <th style="width: 17%;">${thButtonHtml("due", "תאריך סיום")}</th>
+              <th style="width: 20%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
+            </tr>
+          </thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+        <div class="mobile-task-list">${mobileCardsHtml}</div>
+      </div>
+    `;
+    container.appendChild(section);
+  }
+
+  if (renderedCount === 0) {
+    container.innerHTML = `
+      <div class="empty-state-card">
+        <p style="margin: 0; font-weight: 600;">לא נמצאו מטלות התואמות את הסינון הנוכחי.</p>
+      </div>
+    `;
+  }
+}
+
+// --- Sync Orchestration (Approach B: /api/moodle -> parallel /api/webwork) ---
+
+function setSyncBanner(visible, text = "") {
+  const banner = document.getElementById("syncBanner");
+  const txtEl = document.getElementById("syncBannerText");
+  banner.setAttribute("data-visible", visible ? "true" : "false");
+  if (text) txtEl.textContent = text;
+}
+
+function setErrorBanner(visible, text = "") {
+  const banner = document.getElementById("errorBanner");
+  banner.setAttribute("data-visible", visible ? "true" : "false");
+  banner.textContent = text;
+}
+
+async function runSync() {
+  setErrorBanner(false);
+  const syncBtn = document.getElementById("syncNowBtn");
+  syncBtn.disabled = true;
+
+  let cookies = loadJson(STORAGE_KEYS.COOKIES, []);
+
+  try {
+    setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
+    const moodleResp = await fetch("/api/moodle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ cookies, includeClosed: true })
+    });
+
+    if (moodleResp.status === 401) {
+      setSyncBanner(false);
+      // Try silent or interactive authentication via /api/auth
+      openAuthModal();
+      return;
+    }
+
+    if (!moodleResp.ok) {
+      const errObj = await moodleResp.json().catch(() => ({}));
+      throw new Error(errObj.error || `שגיאה בסנכרון מול Moodle (${moodleResp.status})`);
+    }
+
+    const moodleData = await moodleResp.json();
+    cookies = moodleData.cookies || cookies;
+    saveJson(STORAGE_KEYS.COOKIES, cookies);
+
+    state.courses = moodleData.courses || [];
+    const moodleTasks = moodleData.assignments || [];
+    state.assignments = [...moodleTasks];
+    renderDashboard();
+
+    // Step 2: Fetch WeBWorK courses in parallel
+    const wwLinks = moodleData.webworkLinks || [];
+    if (wwLinks.length > 0) {
+      setSyncBanner(true, `טוען מטלות וציונים מ-WeBWorK (${wwLinks.length} קורסים)...`);
+      const wwResults = await Promise.all(
+        wwLinks.map(async (link) => {
+          try {
+            const resp = await fetch("/api/webwork", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ cookies, link })
+            });
+            if (!resp.ok) return { assignments: [] };
+            return await resp.json();
+          } catch {
+            return { assignments: [] };
+          }
+        })
+      );
+
+      const wwTasks = [];
+      for (const res of wwResults) {
+        if (Array.isArray(res.assignments)) {
+          wwTasks.push(...res.assignments);
+        }
+        if (Array.isArray(res.cookies) && res.cookies.length > 0) {
+          cookies = res.cookies;
+        }
+      }
+      saveJson(STORAGE_KEYS.COOKIES, cookies);
+      state.assignments = [...moodleTasks, ...wwTasks];
+    }
+
+    state.fetchedAt = new Date().toISOString();
+    saveJson(STORAGE_KEYS.CACHE, {
+      courses: state.courses,
+      assignments: state.assignments,
+      fetchedAt: state.fetchedAt,
+      userEmail: state.userEmail
+    });
+
+    updateHeaderStatus();
+    renderDashboard();
+  } catch (err) {
+    setErrorBanner(true, err?.message || "אירעה שגיאה בעת הסנכרון.");
+  } finally {
+    setSyncBanner(false);
+    syncBtn.disabled = false;
+  }
+}
+
+function updateHeaderStatus() {
+  const userEl = document.getElementById("userStatusText");
+  const syncEl = document.getElementById("lastSyncedText");
+  userEl.textContent = state.userEmail ? `מחובר: ${state.userEmail}` : "חיבור פעיל";
+  if (state.fetchedAt) {
+    const d = new Date(state.fetchedAt);
+    const pad = (n) => String(n).padStart(2, "0");
+    syncEl.textContent = `עודכן: ${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  }
+}
+
+// --- Auth & 40-Second 2FA Flow (With Mobile App-Switch Recovery) ---
+
+async function openAuthModal() {
+  const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
+  if (savedCreds?.email) {
+    document.getElementById("techEmailInput").value = savedCreds.email;
+  }
+  if (savedCreds?.password) {
+    document.getElementById("techPasswordInput").value = savedCreds.password;
+  }
+  document.getElementById("authCredentialsView").hidden = false;
+  document.getElementById("auth2faView").hidden = true;
+  document.getElementById("authModalError").setAttribute("data-visible", "false");
+  document.getElementById("authModal").setAttribute("data-open", "true");
+}
+
+function closeAuthModal() {
+  clearInterval(state.twoFaCountdownInterval);
+  state.activeAttemptId = null;
+  document.title = "ריכוז מטלות — הטכניון";
+  document.getElementById("authModal").setAttribute("data-open", "false");
+}
+
+function showAuthModalError(msg) {
+  const el = document.getElementById("authModalError");
+  el.textContent = msg;
+  el.setAttribute("data-visible", "true");
+  document.getElementById("authCredentialsView").hidden = false;
+  document.getElementById("auth2faView").hidden = true;
+}
+
+function start2faCountdown(code, timeoutSeconds = 40) {
+  document.getElementById("authCredentialsView").hidden = true;
+  document.getElementById("auth2faView").hidden = false;
+  document.getElementById("auth2faCodeBox").textContent = code;
+  document.title = `[${code}] אימות טכניון`;
+
+  // Request Screen WakeLock on mobile so screen doesn't sleep during 2FA
+  globalThis.navigator?.wakeLock?.request?.("screen")?.catch?.(() => {});
+
+  const startMs = Date.now();
+  const totalMs = timeoutSeconds * 1000;
+  const fillEl = document.getElementById("auth2faCountdownFill");
+  const timerTextEl = document.getElementById("auth2faTimerText");
+
+  clearInterval(state.twoFaCountdownInterval);
+  state.twoFaCountdownInterval = setInterval(() => {
+    const elapsed = Date.now() - startMs;
+    const remSec = Math.max(0, Math.ceil((totalMs - elapsed) / 1000));
+    const ratio = Math.max(0, (totalMs - elapsed) / totalMs);
+    fillEl.style.transform = `scaleX(${ratio})`;
+    timerTextEl.textContent = `${remSec}s / ${timeoutSeconds}s`;
+    if (remSec <= 0) {
+      clearInterval(state.twoFaCountdownInterval);
+    }
+  }, 250);
+}
+
+async function handleAuthSubmit(ev) {
+  ev.preventDefault();
+  const email = document.getElementById("techEmailInput").value.trim();
+  const password = document.getElementById("techPasswordInput").value;
+  const otpCode = document.getElementById("techOtpInput").value.trim();
+  const remember = document.getElementById("rememberCredsCheckbox").checked;
+
+  // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
+  const guard = loadJson(STORAGE_KEYS.GUARD, {});
+  const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
+
+  if (guard.failed_cred_hash && guard.failed_cred_hash === credHash) {
+    showAuthModalError(
+      `[הגנת נעילה] הסיסמה שהוזנה נדחתה בעבר על ידי Microsoft (${guard.failed_reason || "שגיאת אימות"}). כדי למנוע נעילת חשבון בטכניון, אנא עדכן את הסיסמה לפני ניסיון נוסף.`
+    );
+    return;
+  }
+
+  const elapsedMs = Date.now() - (guard.last_sso_attempt_ts || 0);
+  if (guard.last_sso_attempt_ts && elapsedMs < SSO_COOLDOWN_MS) {
+    const waitSec = Math.ceil((SSO_COOLDOWN_MS - elapsedMs) / 1000);
+    showAuthModalError(`נא להמתין ${waitSec} שניות בין ניסיונות התחברות כדי למנוע חסימת אבטחה.`);
+    return;
+  }
+
+  saveJson(STORAGE_KEYS.GUARD, {
+    ...guard,
+    last_sso_attempt_ts: Date.now()
+  });
+
+  if (remember) {
+    saveJson(STORAGE_KEYS.CREDS, await encryptLocalCreds(email, password));
+  } else {
+    localStorage.removeItem(STORAGE_KEYS.CREDS);
+  }
+
+  state.userEmail = email;
+  const attemptId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  state.activeAttemptId = attemptId;
+
+  const submitBtn = document.getElementById("submitAuthBtn");
+  submitBtn.disabled = true;
+
+  try {
+    const cookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    const resp = await fetch("/api/auth", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ attemptId, email, password, cookies, otpCode })
+    });
+
+    if (!resp.ok || !resp.body) {
+      throw new Error(`שגיאת שרת בהתחברות (${resp.status})`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const parts = buffer.split("\n\n");
+      buffer = parts.pop() || "";
+
+      for (const chunk of parts) {
+        const line = chunk.split("\n").find(l => l.startsWith("data: "));
+        if (!line) continue;
+        const event = JSON.parse(line.slice(6));
+
+        if (event.type === "2FA_REQUIRED") {
+          start2faCountdown(event.code || "אשר בנייד", event.timeoutSeconds || 40);
+        } else if (event.type === "OTP_REQUIRED") {
+          document.getElementById("otpFieldWrap").hidden = false;
+          showAuthModalError(event.message || "נדרש קוד אימות בן 6 ספרות.");
+          return;
+        } else if (event.type === "ERROR") {
+          if (event.isCredentialError) {
+            saveJson(STORAGE_KEYS.GUARD, {
+              failed_cred_hash: credHash,
+              failed_at: new Date().toISOString(),
+              failed_reason: event.error,
+              last_sso_attempt_ts: Date.now()
+            });
+          }
+          showAuthModalError(event.error || "שגיאה באימות מול הטכניון.");
+          return;
+        } else if (event.type === "SUCCESS") {
+          await finalizeSuccessfulAuth(event.cookies || []);
+          return;
+        }
+      }
+    }
+  } catch {
+    // If stream dropped on mobile during app-switch to Authenticator, try recovery endpoint
+    if (state.activeAttemptId) {
+      await tryRecoverMobileAuthAttempt(state.activeAttemptId);
+    }
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+async function finalizeSuccessfulAuth(newCookies) {
+  if (Array.isArray(newCookies) && newCookies.length > 0) {
+    saveJson(STORAGE_KEYS.COOKIES, newCookies);
+  }
+  localStorage.removeItem(STORAGE_KEYS.GUARD);
+  closeAuthModal();
+  await runSync();
+}
+
+async function tryRecoverMobileAuthAttempt(attemptId) {
+  if (!attemptId) return;
+  try {
+    const resp = await fetch(`/api/auth?attemptId=${encodeURIComponent(attemptId)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (data.status === "completed" && Array.isArray(data.cookies)) {
+      await finalizeSuccessfulAuth(data.cookies);
+    } else if (data.status === "error" && data.error) {
+      showAuthModalError(data.error);
+    }
+  } catch {
+    // ignore recovery network error
+  }
+}
+
+// --- Event Listeners & Initialization ---
+
+function bindEvents() {
+  document.getElementById("syncNowBtn").addEventListener("click", () => runSync());
+  document.getElementById("themeToggleBtn").addEventListener("click", () => toggleTheme());
+  document.getElementById("openAuthModalBtn").addEventListener("click", () => openAuthModal());
+  document.getElementById("closeAuthModalBtn").addEventListener("click", () => closeAuthModal());
+  document.getElementById("cancel2faBtn").addEventListener("click", () => closeAuthModal());
+  document.getElementById("authForm").addEventListener("submit", handleAuthSubmit);
+
+  document.getElementById("copy2faCodeBtn").addEventListener("click", () => {
+    const code = document.getElementById("auth2faCodeBox").textContent.trim();
+    globalThis.navigator?.clipboard?.writeText?.(code);
+  });
+
+  // Status filter chips
+  document.querySelectorAll(".status-chips-row .chip").forEach((chipBtn) => {
+    chipBtn.addEventListener("click", () => {
+      state.activeStatusChip = chipBtn.getAttribute("data-chip") || "all";
+      document.querySelectorAll(".status-chips-row .chip").forEach(b => b.classList.remove("active"));
+      chipBtn.classList.add("active");
+      renderDashboard();
+    });
+  });
+
+  // Course & End Date filters
+  document.getElementById("courseFilter").addEventListener("change", (ev) => {
+    state.courseFilter = ev.target.value;
+    renderDashboard();
+  });
+
+  document.getElementById("dueFilter").addEventListener("change", (ev) => {
+    state.dueFilter = ev.target.value;
+    const customInput = document.getElementById("customDueDate");
+    customInput.hidden = state.dueFilter !== "custom";
+    renderDashboard();
+  });
+
+  document.getElementById("customDueDate").addEventListener("change", (ev) => {
+    state.customDueDate = ev.target.value;
+    renderDashboard();
+  });
+
+  // Delegated events for Course Accordion Toggle & Per-Course Sorting
+  document.getElementById("coursesContainer").addEventListener("click", (ev) => {
+    const toggleBtn = ev.target.closest("[data-toggle-course]");
+    if (toggleBtn) {
+      const key = toggleBtn.getAttribute("data-toggle-course");
+      state.courseExpanded[key] = !(state.courseExpanded[key] !== false);
+      renderDashboard();
+      return;
+    }
+
+    const thSortBtn = ev.target.closest("[data-sort-course]");
+    if (thSortBtn) {
+      const key = thSortBtn.getAttribute("data-sort-course");
+      const field = thSortBtn.getAttribute("data-sort-field");
+      const curr = state.courseSort[key] || { field: "due", dir: "asc" };
+      if (curr.field === field) {
+        curr.dir = curr.dir === "asc" ? "desc" : "asc";
+      } else {
+        curr.field = field;
+        curr.dir = "asc";
+      }
+      state.courseSort[key] = curr;
+      renderDashboard();
+      return;
+    }
+
+    const dirBtn = ev.target.closest("[data-sort-dir]");
+    if (dirBtn) {
+      const key = dirBtn.getAttribute("data-sort-dir");
+      const curr = state.courseSort[key] || { field: "due", dir: "asc" };
+      curr.dir = curr.dir === "asc" ? "desc" : "asc";
+      state.courseSort[key] = curr;
+      renderDashboard();
+    }
+  });
+
+  document.getElementById("coursesContainer").addEventListener("change", (ev) => {
+    const sortSelect = ev.target.closest("[data-sort-select]");
+    if (sortSelect) {
+      const key = sortSelect.getAttribute("data-sort-select");
+      const curr = state.courseSort[key] || { field: "due", dir: "asc" };
+      curr.field = sortSelect.value;
+      state.courseSort[key] = curr;
+      renderDashboard();
+    }
+  });
+
+  // Mobile App-Switch Recovery when returning from Microsoft Authenticator
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.activeAttemptId) {
+      tryRecoverMobileAuthAttempt(state.activeAttemptId);
+    }
+  });
+}
+
+function initApp() {
+  initTheme();
+  bindEvents();
+
+  const cached = loadJson(STORAGE_KEYS.CACHE, null);
+  if (cached && Array.isArray(cached.assignments) && cached.assignments.length > 0) {
+    state.courses = cached.courses || [];
+    state.assignments = cached.assignments;
+    state.fetchedAt = cached.fetchedAt || null;
+    state.userEmail = cached.userEmail || "";
+    updateHeaderStatus();
+    renderDashboard();
+  }
+}
+
+initApp();
