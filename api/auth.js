@@ -38,20 +38,25 @@ export function consumeAuthAttempt(attemptId) {
 
 async function launchAuthBrowser() {
   const pw = await import("playwright-core");
+  let linuxErr = null;
   if (process.platform === "linux") {
     try {
       const chromiumPkg = await import("@sparticuz/chromium");
       const chromium = chromiumPkg.default || chromiumPkg;
       const executablePath = await chromium.executablePath();
       if (executablePath) {
+        const cleanArgs = (chromium.args || []).map((a) =>
+          a === "--headless='shell'" ? "--headless=shell" : a
+        );
         return await pw.chromium.launch({
-          args: chromium.args,
+          args: cleanArgs,
           executablePath,
           headless: true
         });
       }
-    } catch {
-      // Fallback for local desktop development (Edge / Chrome)
+    } catch (err) {
+      linuxErr = err;
+      console.error("Sparticuz Chromium launch failed:", err);
     }
   }
   for (const channel of ["msedge", "chrome", undefined]) {
@@ -61,7 +66,9 @@ async function launchAuthBrowser() {
       continue;
     }
   }
-  throw new Error("Could not launch headless Chromium for authentication.");
+  throw new Error(
+    `Could not launch headless Chromium for authentication.${linuxErr ? ` (${linuxErr.message || linuxErr})` : ""}`
+  );
 }
 
 function normalizeCookiesForPlaywright(cookies = []) {
