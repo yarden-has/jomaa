@@ -1,0 +1,8 @@
+.env
+.venv/
+.auth/
+.cache/
+__pycache__/
+*.pyc
+output/
+.hallmark/
