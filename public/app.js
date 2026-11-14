@@ -715,6 +715,13 @@ async function handleAuthSubmit(ev) {
   const guard = loadJson(STORAGE_KEYS.GUARD, {});
   const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
 
+  // Ignore false-positive empty-password errors caused by Microsoft slide-in transition
+  if (guard.failed_reason && /please enter your password|enter your password|נא להזין/i.test(guard.failed_reason)) {
+    delete guard.failed_cred_hash;
+    delete guard.failed_reason;
+    saveJson(STORAGE_KEYS.GUARD, guard);
+  }
+
   if (guard.failed_cred_hash && guard.failed_cred_hash === credHash) {
     showAuthModalError(
       `[הגנת נעילה] הסיסמה שהוזנה נדחתה בעבר על ידי Microsoft (${guard.failed_reason || "שגיאת אימות"}). כדי למנוע נעילת חשבון בטכניון, אנא עדכן את הסיסמה לפני ניסיון נוסף.`

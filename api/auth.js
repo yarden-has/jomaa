@@ -199,6 +199,7 @@ export default async function authHandler(req, res) {
     let accountTileClicked = false;
     let emailSubmitted = false;
     let passwordSubmitted = false;
+    let passwordAttempts = 0;
     let anotherWayClicked = false;
     let mfaProofSelected = false;
     let otpSubmitted = false;
@@ -226,17 +227,29 @@ export default async function authHandler(req, res) {
       }
 
       // Check Microsoft Credential Error Banners (Single-Shot Circuit Breaker)
+      let emptyPasswordRetryTriggered = false;
       for (const errSel of ["#usernameError", "#passwordError", "#idSpan_Tile_Error", "#errorText"]) {
         const loc = page.locator(errSel);
         if ((await loc.count()) > 0 && (await loc.first().isVisible())) {
           const errText = (await loc.first().innerText()).trim();
           if (errText) {
-            storeAuthAttempt(attemptId, { status: "error", error: errText, isCredentialError: true });
-            sendEvent({ type: "ERROR", error: errText, isCredentialError: true });
+            const isEmptyPassPrompt = /please enter your password|enter your password|נא להזין את הסיסמה|הזן סיסמה/i.test(errText);
+            if (isEmptyPassPrompt && password && passwordAttempts < 2) {
+              // Microsoft's slide-in transition cleared the password input before submit; retry filling once
+              passwordSubmitted = false;
+              emptyPasswordRetryTriggered = true;
+              break;
+            }
+            const isCredErr = !isEmptyPassPrompt;
+            storeAuthAttempt(attemptId, { status: "error", error: errText, isCredentialError: isCredErr });
+            sendEvent({ type: "ERROR", error: errText, isCredentialError: isCredErr });
             res.end();
             return;
           }
         }
+      }
+      if (emptyPasswordRetryTriggered) {
+        await page.waitForTimeout(400);
       }
 
       // Check MFA Error / Denied Banners
@@ -287,9 +300,23 @@ export default async function authHandler(req, res) {
           throw new Error("נדרשת סיסמה להתחברות (פג תוקף החיבור השמור).");
         }
         passwordSubmitted = true;
+        passwordAttempts += 1;
         sendEvent({ type: "STATUS", message: "מאמת סיסמה..." });
-        await passwdInput.first().fill(password);
-        await page.waitForTimeout(300);
+        const targetPasswd = passwdInput.first();
+        // Wait briefly for Microsoft's slide-in animation & Knockout observable binding to settle
+        await page.waitForTimeout(450);
+        if (typeof targetPasswd.click === "function") {
+          await targetPasswd.click({ timeout: 2000 }).catch(() => {});
+        }
+        await targetPasswd.fill(password);
+        await page.waitForTimeout(250);
+        if (typeof targetPasswd.inputValue === "function") {
+          const currentVal = await targetPasswd.inputValue().catch(() => password);
+          if (currentVal !== password) {
+            await targetPasswd.fill(password);
+            await page.waitForTimeout(200);
+          }
+        }
         await page.locator("#idSIButton9").first().click();
         await page.waitForTimeout(1800);
         continue;
