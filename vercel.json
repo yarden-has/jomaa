@@ -1,0 +1,16 @@
+{
+  "functions": {
+    "api/auth.js": {
+      "maxDuration": 60,
+      "memory": 1024
+    },
+    "api/moodle.js": {
+      "maxDuration": 30,
+      "memory": 512
+    },
+    "api/webwork.js": {
+      "maxDuration": 30,
+      "memory": 512
+    }
+  }
+}

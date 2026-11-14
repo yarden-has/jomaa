@@ -1,0 +1,15 @@
+{
+  "name": "technion-assignments-web",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Stateless Vercel Web App for Technion Moodle & WeBWorK Assignments",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@sparticuz/chromium": "^131.0.0",
+    "cheerio": "^1.0.0",
+    "playwright-core": "^1.49.0"
+  }
+}
