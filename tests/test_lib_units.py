@@ -520,6 +520,107 @@ def test_serverless_handlers():
     assert res["wwResult"]["assignments"][0]["course_key"] == "01040012"
 
 
+def test_ios_auth_mitigations_and_deadline_grace():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "auth.js",
+        ],
+        """
+        const iosUa = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+        const ctxOptsFromHeader = buildAuthContextOptions(
+            { headers: { "user-agent": iosUa } },
+            {}
+        );
+        const ctxOptsFromBody = buildAuthContextOptions(
+            { headers: {} },
+            { userAgent: iosUa }
+        );
+        const ctxOptsSanitized = buildAuthContextOptions(
+            { headers: { "user-agent": "Mozilla/5.0 HeadlessChrome/131.0.0.0 Safari/537.36" } },
+            {}
+        );
+
+        // Step D1 guard: should NOT click #signInAnotherWay while #idDiv_SAOTCAS_Description or #idTxtBx_SAOTCC_OTC is present
+        const d1WhenPushDescPresent = shouldClickSignInAnotherWay({
+            anotherWayVisible: true,
+            anotherWayClicked: false,
+            mfaProofSelected: false,
+            signCount: 0,
+            proofsCount: 0,
+            pushDescCount: 1,
+            otcCount: 0
+        });
+        const d1WhenFidoStuck = shouldClickSignInAnotherWay({
+            anotherWayVisible: true,
+            anotherWayClicked: false,
+            mfaProofSelected: false,
+            signCount: 0,
+            proofsCount: 0,
+            pushDescCount: 0,
+            otcCount: 0
+        });
+
+        // Step D2 proof selection: must skip Email verification ("אימות באמצעות אימייל" / data-value="Email") and pick Authenticator
+        const chosenIdx = chooseMfaProofCandidateIndex([
+            { text: "שלח קוד אימות אל user@campus.technion.ac.il", value: "Email" },
+            { text: "אשר בקשה באפליקציית Microsoft Authenticator", value: "PhoneAppNotification" }
+        ]);
+        const chosenFallbackIdx = chooseMfaProofCandidateIndex([
+            { text: "אימות באמצעות דואר אלקטרוני", value: "Email" },
+            { text: "Windows Hello or security key", value: "Fido" },
+            { text: "השתמש בקוד אימות מאפליקציה", value: "PhoneAppOTP" }
+        ]);
+
+        // Deadline grace calculation: if 2FA was shown and user approved near deadline (sign disappeared or KMSI accepted), extend deadline to hard ceiling
+        const extendedDeadline = computePostApprovalDeadline({
+            currentDeadline: 1000,
+            functionHardDeadline: 9000,
+            nowMs: 950,
+            twoFaWasShown: true,
+            signVisible: false,
+            pushVisible: false,
+            kmsiAccepted: true
+        });
+        const unapprovedDeadline = computePostApprovalDeadline({
+            currentDeadline: 1000,
+            functionHardDeadline: 9000,
+            nowMs: 950,
+            twoFaWasShown: true,
+            signVisible: true,
+            pushVisible: false,
+            kmsiAccepted: false
+        });
+
+        return {
+            ctxOptsFromHeader,
+            ctxOptsFromBody,
+            ctxOptsSanitized,
+            d1WhenPushDescPresent,
+            d1WhenFidoStuck,
+            chosenIdx,
+            chosenFallbackIdx,
+            extendedDeadline,
+            unapprovedDeadline
+        };
+        """,
+    )
+    assert "iPhone" in res["ctxOptsFromHeader"]["userAgent"]
+    assert res["ctxOptsFromHeader"]["locale"] == "he-IL"
+    assert res["ctxOptsFromHeader"]["timezoneId"] == "Asia/Jerusalem"
+    assert "iPhone" in res["ctxOptsFromBody"]["userAgent"]
+    assert "HeadlessChrome" not in res["ctxOptsSanitized"]["userAgent"]
+    assert res["d1WhenPushDescPresent"] is False
+    assert res["d1WhenFidoStuck"] is True
+    assert res["chosenIdx"] == 1
+    assert res["chosenFallbackIdx"] == 2
+    assert res["extendedDeadline"] == 9000
+    assert res["unapprovedDeadline"] == 1000
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
@@ -527,3 +628,5 @@ if __name__ == "__main__":
     print("PASS: test_html_parsers")
     test_serverless_handlers()
     print("PASS: test_serverless_handlers")
+    test_ios_auth_mitigations_and_deadline_grace()
+    print("PASS: test_ios_auth_mitigations_and_deadline_grace")

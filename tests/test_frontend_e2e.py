@@ -326,6 +326,74 @@ def test_frontend_desktop_and_mobile():
         select_font_size = page.locator("#dueFilter").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
         assert select_font_size >= 16.0
 
+        # 3. Verify iOS SSE stream drop (done: true without SUCCESS event) triggers automatic recovery and completes login
+        auth_post_bodies = []
+        auth_mode = {"scenario": "stream_drop_recover"}
+        auth_poll_calls["count"] = 0
+
+        def handle_auth_scenarios(route: Route):
+            url = route.request.url
+            if "/api/auth" in url:
+                if route.request.method == "POST":
+                    auth_post_bodies.append(json.loads(route.request.post_data or "{}"))
+                    if auth_mode["scenario"] == "stream_drop_recover":
+                        # Stream emits 2FA_REQUIRED and then closes cleanly (like iOS Safari backgrounding) without SUCCESS/ERROR
+                        sse_body = 'data: {"type":"2FA_REQUIRED","mode":"number_match","code":"88","timeoutSeconds":40,"attemptId":"att-ios-drop"}\n\n'
+                        route.fulfill(status=200, content_type="text/event-stream", body=sse_body)
+                    elif auth_mode["scenario"] == "timeout_expire":
+                        # Stream emits 1s 2FA_REQUIRED and closes, and polling returns not_found
+                        sse_body = 'data: {"type":"2FA_REQUIRED","mode":"number_match","code":"99","timeoutSeconds":1,"attemptId":"att-ios-timeout"}\n\n'
+                        route.fulfill(status=200, content_type="text/event-stream", body=sse_body)
+                    return
+                elif route.request.method == "GET":
+                    auth_poll_calls["count"] += 1
+                    if auth_mode["scenario"] == "stream_drop_recover":
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"status": "completed", "cookies": mock_moodle_payload["cookies"]}),
+                        )
+                    else:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"status": "not_found"}),
+                        )
+                    return
+            handle_route(route)
+
+        page.unroute("**/*")
+        page.route("**/*", handle_auth_scenarios)
+
+        # Trigger Scenario A: iOS stream drops after 2FA_REQUIRED, recovery endpoint completes login
+        page.evaluate("() => localStorage.removeItem('technion_login_guard_v1')")
+        page.locator("#openAuthModalBtn").click()
+        page.locator("#techEmailInput").fill("ios@campus.technion.ac.il")
+        page.locator("#techPasswordInput").fill("secret123")
+        page.locator("#submitAuthBtn").click()
+
+        # Modal should automatically close after stream-drop recovery succeeds
+        page.wait_for_function("() => document.getElementById('authModal').getAttribute('data-open') === 'false'", timeout=5000)
+        assert len(auth_post_bodies) == 1
+        assert "userAgent" in auth_post_bodies[0] and len(auth_post_bodies[0]["userAgent"]) > 10
+        assert auth_poll_calls["count"] >= 1
+
+        # Trigger Scenario B: 2FA countdown reaches 0s and recovery returns not_found -> modal shows error and resets to credentials view without cooldown lock
+        auth_mode["scenario"] = "timeout_expire"
+        page.locator("#openAuthModalBtn").click()
+        page.locator("#techEmailInput").fill("ios@campus.technion.ac.il")
+        page.locator("#techPasswordInput").fill("secret123")
+        page.locator("#submitAuthBtn").click()
+
+        # Wait for 1s countdown + recovery fallback to transition back from #auth2faView to #authCredentialsView with error banner
+        page.wait_for_function(
+            "() => document.getElementById('authModalError').getAttribute('data-visible') === 'true' && document.getElementById('auth2faView').hidden === true",
+            timeout=6000,
+        )
+        err_banner_text = page.locator("#authModalError").inner_text()
+        assert "40" in err_banner_text or "הזמן" in err_banner_text or "נקטע" in err_banner_text
+        assert page.locator("#submitAuthBtn").is_disabled() is False
+
         browser.close()
 
 

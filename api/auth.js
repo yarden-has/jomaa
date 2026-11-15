@@ -37,8 +37,128 @@ export function consumeAuthAttempt(attemptId) {
   return rest;
 }
 
+const DEFAULT_BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+export function resolveClientUserAgent(req, body) {
+  let rawUa = "";
+  if (body && typeof body.userAgent === "string" && body.userAgent.trim()) {
+    rawUa = body.userAgent.trim();
+  } else if (req?.headers) {
+    if (typeof req.headers.get === "function") {
+      rawUa = req.headers.get("user-agent") || "";
+    } else {
+      rawUa = req.headers["user-agent"] || req.headers["User-Agent"] || "";
+    }
+  }
+  const cleaned = String(rawUa || "").trim().replace(/HeadlessChrome\//gi, "Chrome/");
+  return cleaned || DEFAULT_BROWSER_UA;
+}
+
+export function buildAuthContextOptions(req, body) {
+  return {
+    viewport: { width: 1280, height: 900 },
+    ignoreHTTPSErrors: true,
+    locale: "he-IL",
+    timezoneId: "Asia/Jerusalem",
+    userAgent: resolveClientUserAgent(req, body)
+  };
+}
+
+export function shouldClickSignInAnotherWay({
+  anotherWayVisible = false,
+  anotherWayClicked = false,
+  mfaProofSelected = false,
+  signCount = 0,
+  proofsCount = 0,
+  pushDescCount = 0,
+  otcCount = 0
+} = {}) {
+  return Boolean(
+    anotherWayVisible &&
+      !anotherWayClicked &&
+      !mfaProofSelected &&
+      signCount === 0 &&
+      proofsCount === 0 &&
+      pushDescCount === 0 &&
+      otcCount === 0
+  );
+}
+
+export function chooseMfaProofCandidateIndex(candidates = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return -1;
+
+  // Priority 1: Explicit PhoneAppNotification (Microsoft Authenticator push / number match)
+  const exactPushIdx = candidates.findIndex(
+    (c) => String(c?.value || "").toLowerCase() === "phoneappnotification"
+  );
+  if (exactPushIdx !== -1) return exactPushIdx;
+
+  const skipTokens = [
+    "face",
+    "fingerprint",
+    "security key",
+    "fido",
+    "hello",
+    "email",
+    "mail",
+    "דואר",
+    "אימייל",
+    "מייל"
+  ];
+  const preferTokens = [
+    "authenticator",
+    "approve",
+    "notification",
+    "phoneapp",
+    "אשר",
+    "אפליקצי",
+    "sms",
+    "otp",
+    "קוד"
+  ];
+
+  // Priority 2: Authenticator / OTP / SMS option that is NOT FIDO/Face/Email
+  for (let i = 0; i < candidates.length; i++) {
+    const txt = String(candidates[i]?.text || "").toLowerCase();
+    const val = String(candidates[i]?.value || "").toLowerCase();
+    if (skipTokens.some((s) => txt.includes(s) || val.includes(s))) {
+      continue;
+    }
+    if (preferTokens.some((k) => txt.includes(k) || val.includes(k))) {
+      return i;
+    }
+  }
+
+  // Priority 3: Any non-FIDO, non-Email option
+  for (let i = 0; i < candidates.length; i++) {
+    const txt = String(candidates[i]?.text || "").toLowerCase();
+    const val = String(candidates[i]?.value || "").toLowerCase();
+    if (!skipTokens.some((s) => txt.includes(s) || val.includes(s))) {
+      return i;
+    }
+  }
+
+  return 0;
+}
+
+export function computePostApprovalDeadline({
+  currentDeadline,
+  functionHardDeadline,
+  twoFaWasShown = false,
+  signVisible = false,
+  pushVisible = false,
+  kmsiAccepted = false
+} = {}) {
+  if (twoFaWasShown && (kmsiAccepted || (!signVisible && !pushVisible))) {
+    return Math.max(currentDeadline, functionHardDeadline);
+  }
+  return currentDeadline;
+}
+
 async function launchAuthBrowser() {
   const pw = await import("playwright-core");
+  const stealthArgs = ["--disable-blink-features=AutomationControlled"];
   let linuxErr = null;
   if (process.platform === "linux") {
     try {
@@ -46,9 +166,12 @@ async function launchAuthBrowser() {
       const chromium = chromiumPkg.default || chromiumPkg;
       const executablePath = await chromium.executablePath();
       if (executablePath) {
-        const cleanArgs = (chromium.args || []).map((a) =>
-          a === "--headless='shell'" ? "--headless=shell" : a
-        );
+        const cleanArgs = [
+          ...(chromium.args || []).map((a) =>
+            a === "--headless='shell'" ? "--headless=shell" : a
+          ),
+          ...stealthArgs
+        ];
         return await pw.chromium.launch({
           args: cleanArgs,
           executablePath,
@@ -62,7 +185,7 @@ async function launchAuthBrowser() {
   }
   for (const channel of ["msedge", "chrome", undefined]) {
     try {
-      return await pw.chromium.launch({ channel, headless: true });
+      return await pw.chromium.launch({ channel, headless: true, args: stealthArgs });
     } catch {
       continue;
     }
@@ -156,6 +279,7 @@ export default async function authHandler(req, res) {
   }, 2000);
 
   let browser = null;
+  let context = null;
   try {
     const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
     const initialCookies = normalizeCookiesForPlaywright(cookies);
@@ -178,10 +302,7 @@ export default async function authHandler(req, res) {
 
     sendEvent({ type: "STATUS", message: "פותח חיבור מאובטח לטכניון..." });
     browser = await launchAuthBrowser();
-    const context = await browser.newContext({
-      viewport: { width: 1280, height: 900 },
-      ignoreHTTPSErrors: true
-    });
+    context = await browser.newContext(buildAuthContextOptions(req, body));
 
     if (initialCookies.length > 0) {
       await context.addCookies(initialCookies);
@@ -226,7 +347,8 @@ export default async function authHandler(req, res) {
     let notified2faCode = null;
     let notified2faPush = false;
 
-    let deadline = Date.now() + 52_000;
+    const functionHardDeadline = Date.now() + 56_000;
+    let deadline = functionHardDeadline;
 
     while (Date.now() < deadline) {
       const currentUrl = page.url();
@@ -352,51 +474,6 @@ export default async function authHandler(req, res) {
         continue;
       }
 
-      // D1. Escape Windows Hello / Passkey prompt once
-      const anotherWay = page.locator("#signInAnotherWay");
-      if (
-        (await anotherWay.count()) > 0 &&
-        (await anotherWay.first().isVisible()) &&
-        !anotherWayClicked &&
-        !mfaProofSelected &&
-        (await page.locator("#idRichContext_DisplaySign").count()) === 0 &&
-        (await page.locator("#idDiv_SAOTCS_Proofs div[data-value]").count()) === 0
-      ) {
-        anotherWayClicked = true;
-        await anotherWay.first().click();
-        await page.waitForTimeout(1500);
-        continue;
-      }
-
-      // D2. MFA Proof Selection (Once! Prefer PhoneAppNotification)
-      const proofs = page.locator("#idDiv_SAOTCS_Proofs div[data-value]");
-      if ((await proofs.count()) > 0 && (await proofs.first().isVisible()) && !mfaProofSelected) {
-        let chosenProof = null;
-        const phonePush = page.locator('#idDiv_SAOTCS_Proofs div[data-value="PhoneAppNotification"]');
-        if ((await phonePush.count()) > 0 && (await phonePush.first().isVisible())) {
-          chosenProof = phonePush.first();
-        } else {
-          const count = await proofs.count();
-          for (let i = 0; i < count; i++) {
-            const candidate = proofs.nth(i);
-            const txt = ((await candidate.innerText()) || "").toLowerCase();
-            const val = ((await candidate.getAttribute("data-value")) || "").toLowerCase();
-            if (["face", "fingerprint", "security key", "fido", "hello"].some(s => txt.includes(s) || val.includes(s))) {
-              continue;
-            }
-            if (["authenticator", "approve", "notification", "אשר", "אימות", "sms", "otp"].some(k => txt.includes(k) || val.includes(k))) {
-              chosenProof = candidate;
-              break;
-            }
-          }
-          if (!chosenProof) chosenProof = proofs.first();
-        }
-        mfaProofSelected = true;
-        await chosenProof.click();
-        await page.waitForTimeout(1800);
-        continue;
-      }
-
       // E. Check "Don't ask again for X days" on MFA screen
       const rememberMfa = page.locator("#idChkBx_SAOTCAS_TD");
       if ((await rememberMfa.count()) > 0 && (await rememberMfa.first().isVisible())) {
@@ -411,17 +488,20 @@ export default async function authHandler(req, res) {
 
       // F. Number Matching Display (#idRichContext_DisplaySign) — 40s window
       const signLoc = page.locator("#idRichContext_DisplaySign");
-      if ((await signLoc.count()) > 0 && (await signLoc.first().isVisible())) {
+      const signCount = await signLoc.count();
+      const signVisible = signCount > 0 && (await signLoc.first().isVisible());
+      if (signVisible) {
         const code = (await signLoc.first().innerText()).trim();
         if (code && code !== notified2faCode) {
           notified2faCode = code;
-          deadline = Math.min(deadline, Date.now() + TWO_FA_TIMEOUT_MS);
-          storeAuthAttempt(attemptId, { status: "2fa_required", mode: "number_match", code, timeoutSeconds: 40 });
+          deadline = Math.min(functionHardDeadline, Date.now() + TWO_FA_TIMEOUT_MS);
+          const timeoutSeconds = Math.max(15, Math.min(40, Math.ceil((deadline - Date.now()) / 1000)));
+          storeAuthAttempt(attemptId, { status: "2fa_required", mode: "number_match", code, timeoutSeconds });
           sendEvent({
             type: "2FA_REQUIRED",
             mode: "number_match",
             code,
-            timeoutSeconds: 40,
+            timeoutSeconds,
             attemptId
           });
         }
@@ -431,15 +511,18 @@ export default async function authHandler(req, res) {
 
       // G. Push Approval without number matching (#idDiv_SAOTCAS_Description)
       const pushLoc = page.locator("#idDiv_SAOTCAS_Description");
-      if ((await pushLoc.count()) > 0 && (await pushLoc.first().isVisible()) && !notified2faPush) {
+      const pushDescCount = await pushLoc.count();
+      const pushVisible = pushDescCount > 0 && (await pushLoc.first().isVisible());
+      if (pushVisible && !notified2faPush && !notified2faCode) {
         notified2faPush = true;
-        deadline = Math.min(deadline, Date.now() + TWO_FA_TIMEOUT_MS);
-        storeAuthAttempt(attemptId, { status: "2fa_required", mode: "push", timeoutSeconds: 40 });
+        deadline = Math.min(functionHardDeadline, Date.now() + TWO_FA_TIMEOUT_MS);
+        const timeoutSeconds = Math.max(15, Math.min(40, Math.ceil((deadline - Date.now()) / 1000)));
+        storeAuthAttempt(attemptId, { status: "2fa_required", mode: "push", timeoutSeconds });
         sendEvent({
           type: "2FA_REQUIRED",
           mode: "push",
           code: "אשר בנייד",
-          timeoutSeconds: 40,
+          timeoutSeconds,
           attemptId
         });
         await page.waitForTimeout(1200);
@@ -448,7 +531,8 @@ export default async function authHandler(req, res) {
 
       // H. OTP Input (#idTxtBx_SAOTCC_OTC)
       const otcLoc = page.locator("#idTxtBx_SAOTCC_OTC");
-      if ((await otcLoc.count()) > 0 && (await otcLoc.first().isVisible()) && !otpSubmitted) {
+      const otcCount = await otcLoc.count();
+      if (otcCount > 0 && (await otcLoc.first().isVisible()) && !otpSubmitted) {
         if (otpCode) {
           otpSubmitted = true;
           await otcLoc.first().fill(otpCode);
@@ -468,11 +552,71 @@ export default async function authHandler(req, res) {
         }
       }
 
+      // D1. Escape Windows Hello / Passkey prompt once (ONLY when no Authenticator push/number/OTP is active)
+      const anotherWay = page.locator("#signInAnotherWay");
+      const proofs = page.locator("#idDiv_SAOTCS_Proofs div[data-value]");
+      const proofsCount = await proofs.count();
+      const anotherWayVisible = (await anotherWay.count()) > 0 && (await anotherWay.first().isVisible());
+      if (
+        shouldClickSignInAnotherWay({
+          anotherWayVisible,
+          anotherWayClicked,
+          mfaProofSelected,
+          signCount,
+          proofsCount,
+          pushDescCount,
+          otcCount
+        })
+      ) {
+        anotherWayClicked = true;
+        await anotherWay.first().click();
+        await page.waitForTimeout(1500);
+        continue;
+      }
+
+      // D2. MFA Proof Selection (Once! Prefer PhoneAppNotification, never Email)
+      if (proofsCount > 0 && (await proofs.first().isVisible()) && !mfaProofSelected) {
+        const candidates = [];
+        for (let i = 0; i < proofsCount; i++) {
+          const candidate = proofs.nth(i);
+          candidates.push({
+            text: (await candidate.innerText().catch(() => "")) || "",
+            value: (await candidate.getAttribute("data-value").catch(() => "")) || ""
+          });
+        }
+        const chosenIdx = chooseMfaProofCandidateIndex(candidates);
+        const chosenProof = chosenIdx >= 0 ? proofs.nth(chosenIdx) : proofs.first();
+        mfaProofSelected = true;
+        await chosenProof.click();
+        await page.waitForTimeout(1800);
+        continue;
+      }
+
+      // Extend deadline if 2FA was shown and the user already approved it (transitioning to KMSI / Moodle redirect)
+      deadline = computePostApprovalDeadline({
+        currentDeadline: deadline,
+        functionHardDeadline,
+        nowMs: Date.now(),
+        twoFaWasShown: Boolean(notified2faCode || notified2faPush),
+        signVisible,
+        pushVisible,
+        kmsiAccepted
+      });
+
       // I. "Stay signed in?" KMSI prompt
       const kmsiLoc = page.locator("#kmsiTitle, #KmsiCheckboxField, input[name='DontShowAgain']");
       const stayBtn = page.locator("#idSIButton9");
       if ((await kmsiLoc.count()) > 0 && (await kmsiLoc.first().isVisible()) && (await stayBtn.count()) > 0 && !kmsiAccepted) {
         kmsiAccepted = true;
+        deadline = computePostApprovalDeadline({
+          currentDeadline: deadline,
+          functionHardDeadline,
+          nowMs: Date.now(),
+          twoFaWasShown: true,
+          signVisible: false,
+          pushVisible: false,
+          kmsiAccepted: true
+        });
         const chk = page.locator("#KmsiCheckboxField, input[name='DontShowAgain']");
         try {
           if ((await chk.count()) > 0 && (await chk.first().isVisible()) && !(await chk.first().isChecked())) {
@@ -482,18 +626,36 @@ export default async function authHandler(req, res) {
           // ignore
         }
         await stayBtn.first().click();
-        await page.waitForTimeout(1800);
+        await page
+          .waitForURL((u) => String(u).startsWith(cleanMoodleUrl) && !String(u).includes("/auth/oidc/"), {
+            timeout: 6000
+          })
+          .catch(() => {});
         continue;
       }
 
       await page.waitForTimeout(1000);
     }
 
+    // Final check in case navigation to Moodle completed right as the loop ended
+    const lastUrl = page.url();
+    if (lastUrl.startsWith(cleanMoodleUrl) && !lastUrl.includes("/auth/oidc/") && !lastUrl.includes("/login/")) {
+      const lastHtml = await page.content().catch(() => "");
+      if (extractMoodleSesskey(lastHtml)) {
+        const finalCookies = await context.cookies();
+        storeAuthAttempt(attemptId, { status: "completed", cookies: finalCookies });
+        sendEvent({ type: "SUCCESS", cookies: finalCookies });
+        res.end();
+        return;
+      }
+    }
+
     throw new Error("תם הזמן לאישור האימות הדו-שלבי (40 שניות). אנא נסה שנית.");
   } catch (err) {
     const message = err?.message || String(err);
-    storeAuthAttempt(attemptId, { status: "error", error: message });
-    sendEvent({ type: "ERROR", error: message });
+    const partialCookies = context ? await context.cookies().catch(() => []) : [];
+    storeAuthAttempt(attemptId, { status: "error", error: message, partialCookies });
+    sendEvent({ type: "ERROR", error: message, partialCookies });
     if (!clientClosed) {
       res.end();
     }
