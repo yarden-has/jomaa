@@ -747,6 +747,7 @@ def fetch_moodle_data(
                         record_tool_link(spec, cid, cname, href, text, is_lti=False, is_direct=True)
 
             # B. Moodle LTI or URL activities that match WeBWorK / Gradescope keywords
+            course_lti_candidates: list[tuple[str, str]] = []
             for activity in soup.select("li.activity, div.activity-item"):
                 a_tag = activity.find("a", href=True)
                 if not a_tag:
@@ -765,9 +766,13 @@ def fetch_moodle_data(
                 is_url_mod = "/mod/url/view.php" in href
 
                 if is_lti or is_url_mod:
+                    matched_known = False
                     for spec in tool_specs:
                         if any(k in low_text for k in spec["keywords"]):
                             record_tool_link(spec, cid, cname, href, act_name, is_lti=is_lti, is_direct=False)
+                            matched_known = True
+                    if is_lti and not matched_known:
+                        course_lti_candidates.append((href, act_name))
 
                 # C. Check for course-page assignments with activity-dates not in timeline
                 if (
@@ -814,6 +819,23 @@ def fetch_moodle_data(
         except Exception as exc:
             log(f"[MOODLE] Warning: error scanning course {cname}: {exc}")
 
+        # Probe unmatched LTI links in this course if no Gradescope link was matched by keyword
+        if course_lti_candidates and not any(l["course_id"] == cid for l in gradescope_links):
+            for cand_href, cand_name in course_lti_candidates:
+                m_id = re.search(r"[?&]id=(\d+)", cand_href)
+                if not m_id:
+                    continue
+                probe_url = f"{moodle_url}/mod/lti/launch.php?id={m_id.group(1)}"
+                try:
+                    resp = page.request.get(probe_url, timeout=15000)
+                    probe_html = resp.text()
+                    if re.search(r"lti\.int\.turnitin\.com/launch/gs|gradescope\.com", probe_html, re.I):
+                        record_tool_link(tool_specs[1], cid, cname, cand_href, cand_name, is_lti=True, is_direct=False)
+                        log(f"[MOODLE] Discovered Gradescope LTI '{cand_name}' in {cname}.")
+                        break
+                except Exception:
+                    pass
+
     # 5. Check submission status on extra Moodle assignments discovered on course pages
     for extra_item in extra_moodle_assignments:
         try:
@@ -839,8 +861,8 @@ def fetch_moodle_data(
             extra_item["completed"] = False
             extra_item["progress"] = "Unknown"
 
-    # Save discovered WeBWorK links and extra Moodle assignments to cache
-    if webwork_links:
+    # Save discovered WeBWorK & Gradescope links and extra Moodle assignments to cache
+    if webwork_links or gradescope_links:
         AUTH_DIR.mkdir(parents=True, exist_ok=True)
         WW_CACHE_FILE.write_text(
             json.dumps(
@@ -1479,20 +1501,49 @@ def fetch_gradescope_assignments(
 
         log(f"[GRADESCOPE] Opening {cname} via {target_url}...")
         try:
-            page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
-            try:
-                page.wait_for_url(re.compile(r"gradescope\.com"), timeout=15000)
-            except Exception:
-                pass
-            page.wait_for_load_state("domcontentloaded", timeout=15000)
-            polite_delay(1.0, 1.8)
+            resp = page.request.get(target_url, timeout=30000)
+            current_url = resp.url
+            current_html = resp.text()
 
-            current_url = page.url
+            for _ in range(8):
+                if (
+                    "assignments-student-table" in current_html
+                    or "submissionTimeChart" in current_html
+                    or re.search(r"gradescope\.com/courses/\d+", current_url, re.I)
+                ):
+                    break
+
+                soup_hop = BeautifulSoup(current_html, "html.parser")
+                form = soup_hop.find("form", attrs={"action": True})
+                if form:
+                    action_url = urljoin(current_url, form["action"])
+                    form_data = {
+                        inp["name"]: inp.get("value", "")
+                        for inp in form.find_all("input", attrs={"name": True})
+                    }
+                    resp = page.request.post(action_url, form=form_data, timeout=30000)
+                    current_url = resp.url
+                    current_html = resp.text()
+                    continue
+
+                m_redir = re.search(
+                    r'let\s+redirect_url\s*=\s*new\s+URL\(\s*"([^"]+)"\s*\)',
+                    current_html,
+                )
+                if m_redir:
+                    next_url = json.loads(f'"{m_redir.group(1)}"')
+                    resp = page.request.get(next_url, timeout=30000)
+                    current_url = resp.url
+                    current_html = resp.text()
+                    continue
+
+                break
+
             m_sub = re.match(r"^(https?://[^/]+/courses/\d+)/assignments/", current_url)
-            if m_sub:
-                page.goto(m_sub.group(1), wait_until="domcontentloaded", timeout=30000)
-                polite_delay(0.8, 1.4)
-                current_url = page.url
+            if m_sub and "assignments-student-table" not in current_html:
+                resp = page.request.get(m_sub.group(1), timeout=30000)
+                current_url = resp.url
+                current_html = resp.text()
 
             if "gradescope.com" not in current_url.lower():
                 log(f"[GRADESCOPE] Warning: did not reach gradescope.com for {cname} (landed on {current_url}).")
@@ -1505,7 +1556,7 @@ def fetch_gradescope_assignments(
             seen_gs_courses.add(gs_cid)
 
             tasks = parse_gradescope_course_page(
-                page.content(),
+                current_html,
                 current_url,
                 course_name=cname,
                 course_id=cid,

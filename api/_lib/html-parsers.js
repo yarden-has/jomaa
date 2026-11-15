@@ -202,10 +202,12 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
 
   const webworkLinks = [];
   const gradescopeLinks = [];
+  const ltiCandidates = [];
   const extraAssignments = [];
   const activityDatesByCmid = {};
   const seenWwUrls = new Set();
   const seenGsUrls = new Set();
+  const seenLtiCandidateUrls = new Set();
   const toolSpecs = [
     {
       links: webworkLinks,
@@ -301,9 +303,26 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     const isUrlMod = href.includes("/mod/url/view.php");
 
     if (isLti || isUrlMod) {
+      let matchedKnownTool = false;
       for (const spec of toolSpecs) {
         if (spec.keywords.some(k => lowCombined.includes(k))) {
           recordToolLink(spec, href, actName, isLti, isUrlMod, false);
+          matchedKnownTool = true;
+        }
+      }
+      if (isLti && !matchedKnownTool && !seenWwUrls.has(href) && !seenGsUrls.has(href) && !seenLtiCandidateUrls.has(href)) {
+        const mId = href.match(/[?&]id=(\d+)/);
+        if (mId) {
+          seenLtiCandidateUrls.add(href);
+          ltiCandidates.push({
+            course_id: cid,
+            course_key: courseKey,
+            course_name: cname,
+            link_text: actName || "External tool",
+            url: href,
+            launch_url: `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${mId[1]}`,
+            type: "lti"
+          });
         }
       }
     }
@@ -348,7 +367,7 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     }
   }
 
-  return { webworkLinks, gradescopeLinks, extraAssignments, activityDatesByCmid };
+  return { webworkLinks, gradescopeLinks, ltiCandidates, extraAssignments, activityDatesByCmid };
 }
 
 export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() / 1000)) {
@@ -420,7 +439,7 @@ export function parseLtiLaunchForm(html) {
   return { actionUrl, fields };
 }
 
-function resolveRelativeUrl(baseUrl, relativeHref) {
+export function resolveRelativeUrl(baseUrl, relativeHref) {
   if (!relativeHref) return baseUrl;
   try {
     return new URL(relativeHref, baseUrl).toString();

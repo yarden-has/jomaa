@@ -7,6 +7,10 @@ function looksLikeGradescopeCoursePage(html) {
   return s.includes("assignments-student-table") || s.includes("submissionTimeChart");
 }
 
+function isOnGradescopeCourseUrl(url) {
+  return /gradescope\.com\/courses\/\d+/i.test(String(url || ""));
+}
+
 export async function executeGradescopeSync({
   cookies = [],
   link,
@@ -25,31 +29,53 @@ export async function executeGradescopeSync({
   let currentHtml = first.html;
   let currentUrl = first.url;
 
-  // Follow up to 5 LTI 1.3 auto-submit <form> hops until we reach Gradescope's course page
-  for (let formHop = 0; formHop < 5; formHop++) {
-    if (looksLikeGradescopeCoursePage(currentHtml)) break;
-    const form = parseLtiLaunchForm(currentHtml);
-    if (!form) break;
+  // Follow up to 8 LTI 1.3 hops (auto-submit <form>s + Turnitin JS redirect_url) until we reach Gradescope
+  for (let hop = 0; hop < 8; hop++) {
+    if (looksLikeGradescopeCoursePage(currentHtml) || isOnGradescopeCourseUrl(currentUrl)) break;
 
-    const actionUrl = resolveRelativeUrl(currentUrl, form.actionUrl);
-    const params = new URLSearchParams();
-    for (const [k, v] of Object.entries(form.fields)) {
-      params.append(k, v);
+    const form = parseLtiLaunchForm(currentHtml);
+    if (form) {
+      const actionUrl = resolveRelativeUrl(currentUrl, form.actionUrl);
+      const params = new URLSearchParams();
+      for (const [k, v] of Object.entries(form.fields)) {
+        params.append(k, v);
+      }
+
+      const postRes = await fetchWithCookieJar(
+        fetchImpl,
+        actionUrl,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: params.toString()
+        },
+        cookieJar
+      );
+      cookieJar = postRes.cookieJar;
+      currentHtml = postRes.html;
+      currentUrl = postRes.url;
+      continue;
     }
 
-    const postRes = await fetchWithCookieJar(
-      fetchImpl,
-      actionUrl,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: params.toString()
-      },
-      cookieJar
-    );
-    cookieJar = postRes.cookieJar;
-    currentHtml = postRes.html;
-    currentUrl = postRes.url;
+    // Turnitin LTI 1.3 (/launch) uses `let redirect_url = new URL("...")` to bounce to gradescope.com
+    const jsUrlMatch = String(currentHtml || "").match(/let\s+redirect_url\s*=\s*new\s+URL\(\s*"([^"]+)"\s*\)/);
+    if (jsUrlMatch) {
+      let nextUrl = "";
+      try {
+        nextUrl = JSON.parse(`"${jsUrlMatch[1]}"`);
+      } catch {
+        nextUrl = jsUrlMatch[1].replace(/\\\//g, "/").replace(/\\u0026/g, "&");
+      }
+      if (nextUrl) {
+        const getRes = await fetchWithCookieJar(fetchImpl, nextUrl, { method: "GET" }, cookieJar);
+        cookieJar = getRes.cookieJar;
+        currentHtml = getRes.html;
+        currentUrl = getRes.url;
+        continue;
+      }
+    }
+
+    break;
   }
 
   // If LTI landed on a specific assignment subpage (/courses/{id}/assignments/...), fetch the course root
