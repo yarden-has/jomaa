@@ -1,4 +1,9 @@
-import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./_lib/cookies.js";
+import {
+  serializeCookieHeader,
+  extractSetCookies,
+  mergeCookieJars,
+  fetchWithCookieJar
+} from "./_lib/cookies.js";
 import { filterExcludedTasks } from "./_lib/task-filters.js";
 import {
   parseLtiLaunchForm,
@@ -6,51 +11,6 @@ import {
   parseWebworkGradesPage,
   mergeWebworkGrades
 } from "./_lib/html-parsers.js";
-
-async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookieJar, maxRedirects = 6) {
-  let currentUrl = initialUrl;
-  let method = initOpts?.method || "GET";
-  let body = initOpts?.body;
-  let extraHeaders = { ...(initOpts?.headers || {}) };
-  let jar = cookieJar;
-  let lastResp = null;
-
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const reqHeaders = {
-      ...extraHeaders,
-      Cookie: serializeCookieHeader(jar, currentUrl)
-    };
-    if (method === "GET") {
-      delete reqHeaders["Content-Type"];
-    }
-    const resp = await fetchImpl(currentUrl, {
-      method,
-      headers: reqHeaders,
-      body: method === "POST" ? body : undefined,
-      redirect: "manual"
-    });
-    jar = mergeCookieJars(jar, extractSetCookies(resp, resp.url || currentUrl));
-    lastResp = resp;
-
-    const redirectLoc = resp.headers && typeof resp.headers.get === "function"
-      ? resp.headers.get("location")
-      : null;
-    if (!redirectLoc) {
-      if (resp.url) currentUrl = resp.url;
-      break;
-    }
-
-    currentUrl = new URL(redirectLoc, currentUrl).toString();
-    const status = resp.status || 302;
-    if (status !== 307 && status !== 308) {
-      method = "GET";
-      body = undefined;
-    }
-  }
-
-  const html = lastResp ? await lastResp.text() : "";
-  return { html, url: currentUrl, cookieJar: jar };
-}
 
 export async function executeWebworkSync({
   cookies = [],

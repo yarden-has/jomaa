@@ -4,8 +4,12 @@ import { filterExcludedTasks, shouldExcludeTask } from "./_lib/task-filters.js";
 import {
   decodeHtmlEntities,
   extractMoodleSesskey,
+  applyMicrosoftLoginHint,
+  extractMoodleCalendarExportProp,
+  parseMoodleIcsCalendar,
   parseMoodleCoursePage,
-  parseMoodleSubmissionStatus
+  parseMoodleSubmissionStatus,
+  parseLtiLaunchForm
 } from "./_lib/html-parsers.js";
 
 async function callMoodleAjax(fetchImpl, moodleUrl, sesskey, cookieJar, methodname, args) {
@@ -28,15 +32,168 @@ async function callMoodleAjax(fetchImpl, moodleUrl, sesskey, cookieJar, methodna
   return null;
 }
 
+export async function trySilentOidcRefresh({
+  fetchImpl = globalThis.fetch,
+  moodleUrl = "https://moodle26.technion.ac.il",
+  cookies = [],
+  email = ""
+}) {
+  const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+  let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
+  if (cookieJar.length === 0) {
+    return { ok: false, cookies: cookieJar, sesskey: null };
+  }
+
+  try {
+    let currentUrl = `${cleanMoodleUrl}/auth/oidc/?source=loginpage`;
+    let method = "GET";
+    let body = undefined;
+    let extraHeaders = {};
+    let html = "";
+
+    for (let hop = 0; hop < 10; hop++) {
+      if (method === "GET" && email) {
+        const hinted = applyMicrosoftLoginHint(currentUrl, email);
+        if (hinted) {
+          currentUrl = hinted;
+        }
+      }
+
+      const reqHeaders = {
+        ...extraHeaders,
+        Cookie: serializeCookieHeader(cookieJar, currentUrl)
+      };
+      if (method === "GET") {
+        delete reqHeaders["Content-Type"];
+      }
+
+      const resp = await fetchImpl(currentUrl, {
+        method,
+        headers: reqHeaders,
+        body: method === "POST" ? body : undefined,
+        redirect: "manual"
+      });
+      if (!resp) break;
+
+      cookieJar = mergeCookieJars(cookieJar, extractSetCookies(resp, resp.url || currentUrl));
+
+      const redirectLoc =
+        resp.headers && typeof resp.headers.get === "function"
+          ? resp.headers.get("location")
+          : null;
+
+      if (redirectLoc) {
+        currentUrl = new URL(redirectLoc, currentUrl).toString();
+        const status = resp.status || 302;
+        if (status !== 307 && status !== 308) {
+          method = "GET";
+          body = undefined;
+        }
+        continue;
+      }
+
+      if (resp.url) {
+        currentUrl = resp.url;
+      }
+      html = typeof resp.text === "function" ? await resp.text() : "";
+
+      // Handle Microsoft OIDC form_post response back to Moodle
+      const form = parseLtiLaunchForm(html);
+      if (
+        form &&
+        form.actionUrl &&
+        (form.fields.code || form.fields.id_token || form.fields.SAMLResponse || form.actionUrl.includes("/auth/oidc"))
+      ) {
+        currentUrl = new URL(form.actionUrl, currentUrl).toString();
+        const formParams = new URLSearchParams();
+        for (const [k, v] of Object.entries(form.fields)) {
+          formParams.append(k, v);
+        }
+        method = "POST";
+        body = formParams.toString();
+        extraHeaders = { "Content-Type": "application/x-www-form-urlencoded" };
+        continue;
+      }
+
+      break;
+    }
+
+    if (
+      currentUrl.startsWith(cleanMoodleUrl) &&
+      !currentUrl.includes("/login/") &&
+      !currentUrl.includes("/auth/oidc/")
+    ) {
+      const sesskey = extractMoodleSesskey(html);
+      if (sesskey) {
+        return { ok: true, cookies: cookieJar, sesskey, html };
+      }
+    }
+
+    if (currentUrl.startsWith(cleanMoodleUrl) && !currentUrl.includes("/login/")) {
+      const myUrl = `${cleanMoodleUrl}/my/`;
+      const myResp = await fetchImpl(myUrl, {
+        method: "GET",
+        headers: { Cookie: serializeCookieHeader(cookieJar, myUrl) },
+        redirect: "manual"
+      });
+      if (myResp) {
+        cookieJar = mergeCookieJars(cookieJar, extractSetCookies(myResp, myResp.url || myUrl));
+        const loc = myResp.headers && typeof myResp.headers.get === "function" ? myResp.headers.get("location") : null;
+        if (!loc) {
+          const myHtml = typeof myResp.text === "function" ? await myResp.text() : "";
+          const sesskey = extractMoodleSesskey(myHtml);
+          if (sesskey) {
+            return { ok: true, cookies: cookieJar, sesskey, html: myHtml };
+          }
+        }
+      }
+    }
+  } catch {
+    // Silent refresh failed; caller will fall back to interactive/Playwright auth
+  }
+
+  return { ok: false, cookies: cookieJar, sesskey: null };
+}
+
+export async function fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar) {
+  try {
+    const exportUrl = `${cleanMoodleUrl}/calendar/export.php`;
+    const postBody =
+      `sesskey=${encodeURIComponent(sesskey)}` +
+      `&_qf__core_calendar_export_form=1` +
+      `&events[exportevents]=all` +
+      `&period[timeperiod]=recentupcoming` +
+      `&generateurl=${encodeURIComponent("השג את כתובת ה-URL של לוח השנה")}`;
+
+    const resp = await fetchImpl(exportUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Cookie": serializeCookieHeader(cookieJar, exportUrl)
+      },
+      body: postBody
+    });
+    if (!resp || typeof resp.text !== "function") return "";
+    const html = await resp.text();
+    return extractMoodleCalendarExportProp(html) || "";
+  } catch {
+    return "";
+  }
+}
+
 export async function executeMoodleSync({
   cookies = [],
   moodleUrl = "https://moodle26.technion.ac.il",
   includeClosed = true,
+  email = "",
+  moodleCalProp = "",
+  cachedCourses = [],
   fetchImpl = globalThis.fetch,
   nowTs = Math.floor(Date.now() / 1000)
 }) {
   const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
+  let activeCalProp = String(moodleCalProp || "").trim();
 
   // 1. Verify Moodle session on /my/ and extract sesskey
   const myUrl = `${cleanMoodleUrl}/my/`;
@@ -51,26 +208,58 @@ export async function executeMoodleSync({
   const finalMyUrl = myResp.url || myUrl;
   const myHtml = await myResp.text();
 
-  if (
+  const isRedirectedToAuth =
     finalMyUrl.includes("/login/") ||
     finalMyUrl.includes("/auth/oidc/") ||
-    finalMyUrl.includes("login.microsoftonline.com")
-  ) {
-    const err = new Error("SESSION_EXPIRED");
-    err.statusCode = 401;
-    throw err;
+    finalMyUrl.includes("login.microsoftonline.com");
+
+  let sesskey = !isRedirectedToAuth ? extractMoodleSesskey(myHtml) : null;
+
+  // 1b. Fast Path #1: If MoodleSession expired, try pure-fetch silent OIDC refresh using saved Microsoft cookies
+  if (!sesskey && cookieJar.length > 0) {
+    const refreshed = await trySilentOidcRefresh({
+      fetchImpl,
+      moodleUrl: cleanMoodleUrl,
+      cookies: cookieJar,
+      email
+    });
+    if (refreshed.ok && refreshed.sesskey) {
+      cookieJar = refreshed.cookies;
+      sesskey = refreshed.sesskey;
+    }
   }
 
-  const sesskey = extractMoodleSesskey(myHtml);
+  // 1c. Fast Path #2 (Technion++ iCal export_execute.php): If session & silent OIDC both expired, fetch iCal feed
   if (!sesskey) {
+    if (activeCalProp) {
+      try {
+        const icsUrl = `${cleanMoodleUrl}/calendar/export_execute.php?preset_what=all&preset_time=recentupcoming&${activeCalProp}`;
+        const icsResp = await fetchImpl(icsUrl, { method: "GET" });
+        const icsText = icsResp && typeof icsResp.text === "function" ? await icsResp.text() : "";
+        if (icsText && icsText.includes("BEGIN:VCALENDAR") && icsText.trim() !== "Invalid authentication") {
+          const icsAssignments = parseMoodleIcsCalendar(icsText, cachedCourses, cleanMoodleUrl, nowTs);
+          return {
+            courses: Array.isArray(cachedCourses) ? cachedCourses : [],
+            assignments: filterExcludedTasks(icsAssignments),
+            webworkLinks: [],
+            cookies: cookieJar,
+            moodleCalProp: activeCalProp,
+            authExpired: true
+          };
+        }
+      } catch {
+        // Ignore iCal fallback error and throw SESSION_EXPIRED below
+      }
+    }
+
     const err = new Error("SESSION_EXPIRED");
     err.statusCode = 401;
     throw err;
   }
 
-  // 2. Fetch Timeline Action Events & Enrolled Courses in parallel
+  // 2. Fetch Timeline Action Events, Enrolled Courses, and (if missing) Calendar Export Token in parallel
   const timesortFrom = nowTs - (includeClosed ? 14 * 86400 : 86400);
-  const [eventsData, coursesData] = await Promise.all([
+  const [eventsData, coursesData, fetchedCalProp] = await Promise.all([
     callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_calendar_get_action_events_by_timesort", {
       timesortfrom: timesortFrom,
       limitnum: 50
@@ -80,8 +269,15 @@ export async function executeMoodleSync({
       limit: 100,
       classification: "inprogress",
       sort: "fullname"
-    }).catch(() => ({ courses: [] }))
+    }).catch(() => ({ courses: [] })),
+    activeCalProp
+      ? Promise.resolve(activeCalProp)
+      : fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar)
   ]);
+
+  if (fetchedCalProp) {
+    activeCalProp = fetchedCalProp;
+  }
 
   const courses = [];
   const seenCourseIds = new Set();
@@ -245,7 +441,8 @@ export async function executeMoodleSync({
     courses,
     assignments: filterExcludedTasks(moodleAssignments),
     webworkLinks,
-    cookies: cookieJar
+    cookies: cookieJar,
+    moodleCalProp: activeCalProp
   };
 }
 
@@ -262,7 +459,10 @@ export default async function moodleHandler(req, res) {
     const result = await executeMoodleSync({
       cookies: body.cookies || [],
       moodleUrl: body.moodleUrl || "https://moodle26.technion.ac.il",
-      includeClosed: body.includeClosed ?? true
+      includeClosed: body.includeClosed ?? true,
+      email: body.email || "",
+      moodleCalProp: body.moodleCalProp || "",
+      cachedCourses: body.cachedCourses || []
     });
     res.statusCode = 200;
     res.setHeader("Content-Type", "application/json; charset=utf-8");

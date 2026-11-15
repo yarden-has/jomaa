@@ -105,3 +105,48 @@ export function mergeCookieJars(existing = [], incoming = []) {
   }
   return Array.from(map.values());
 }
+
+export async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookieJar, maxRedirects = 6) {
+  let currentUrl = initialUrl;
+  let method = initOpts?.method || "GET";
+  let body = initOpts?.body;
+  let extraHeaders = { ...(initOpts?.headers || {}) };
+  let jar = Array.isArray(cookieJar) ? [...cookieJar] : [];
+  let lastResp = null;
+
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const reqHeaders = {
+      ...extraHeaders,
+      Cookie: serializeCookieHeader(jar, currentUrl)
+    };
+    if (method === "GET" || method === "HEAD") {
+      delete reqHeaders["Content-Type"];
+    }
+    const resp = await fetchImpl(currentUrl, {
+      method,
+      headers: reqHeaders,
+      body: method === "POST" ? body : undefined,
+      redirect: "manual"
+    });
+    jar = mergeCookieJars(jar, extractSetCookies(resp, resp?.url || currentUrl));
+    lastResp = resp;
+
+    const redirectLoc = resp?.headers && typeof resp.headers.get === "function"
+      ? resp.headers.get("location")
+      : null;
+    if (!redirectLoc) {
+      if (resp?.url) currentUrl = resp.url;
+      break;
+    }
+
+    currentUrl = new URL(redirectLoc, currentUrl).toString();
+    const status = resp.status || 302;
+    if (status !== 307 && status !== 308) {
+      method = "GET";
+      body = undefined;
+    }
+  }
+
+  const html = lastResp && typeof lastResp.text === "function" ? await lastResp.text() : "";
+  return { html, url: currentUrl, cookieJar: jar, status: lastResp?.status || 200 };
+}

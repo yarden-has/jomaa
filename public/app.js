@@ -3,6 +3,7 @@ const STORAGE_KEYS = {
   CACHE: "technion_assignments_cache_v1",
   GUARD: "technion_login_guard_v1",
   CREDS: "technion_local_creds_v1",
+  CAL_PROP: "technion_moodle_cal_prop_v1",
   THEME: "technion_theme_v1"
 };
 
@@ -544,19 +545,27 @@ async function runSync() {
   syncBtn.disabled = true;
 
   let cookies = loadJson(STORAGE_KEYS.COOKIES, []);
+  const moodleCalProp = localStorage.getItem(STORAGE_KEYS.CAL_PROP) || "";
+  const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
+  const hintEmail = state.userEmail || savedCreds?.email || "";
 
   try {
     setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
     const moodleResp = await fetch("/api/moodle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cookies, includeClosed: true })
+      body: JSON.stringify({
+        cookies,
+        includeClosed: true,
+        email: hintEmail,
+        moodleCalProp,
+        cachedCourses: state.courses
+      })
     });
 
     if (moodleResp.status === 401) {
       setSyncBanner(false);
-      // Try silent or interactive authentication via /api/auth
-      openAuthModal();
+      await openAuthModal({ autoSubmit: true });
       return;
     }
 
@@ -568,9 +577,29 @@ async function runSync() {
     const moodleData = await moodleResp.json();
     cookies = moodleData.cookies || cookies;
     saveJson(STORAGE_KEYS.COOKIES, cookies);
+    if (moodleData.moodleCalProp) {
+      try {
+        localStorage.setItem(STORAGE_KEYS.CAL_PROP, moodleData.moodleCalProp);
+      } catch {
+        // ignore storage error
+      }
+    }
 
-    state.courses = moodleData.courses || [];
+    if (Array.isArray(moodleData.courses) && moodleData.courses.length > 0) {
+      state.courses = moodleData.courses;
+    }
     const moodleTasks = (moodleData.assignments || []).filter(t => !isExcludedClientTask(t));
+
+    if (moodleData.authExpired) {
+      // Fast iCal fallback returned Moodle deadlines while session cookies expired; preserve cached WeBWorK tasks
+      const existingWwTasks = state.assignments.filter(t => t.source === "WeBWorK" && !isExcludedClientTask(t));
+      state.assignments = [...moodleTasks, ...existingWwTasks];
+      renderDashboard();
+      setSyncBanner(false);
+      await openAuthModal({ autoSubmit: true });
+      return;
+    }
+
     state.assignments = [...moodleTasks];
     renderDashboard();
 
@@ -645,7 +674,7 @@ function setAuthLoading(visible, text = "מתחבר לשרתי הטכניון ו
   if (txt && text) txt.textContent = text;
 }
 
-async function openAuthModal() {
+async function openAuthModal(opts = {}) {
   const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
   if (savedCreds?.email) {
     document.getElementById("techEmailInput").value = savedCreds.email;
@@ -658,6 +687,22 @@ async function openAuthModal() {
   document.getElementById("auth2faView").hidden = true;
   document.getElementById("authModalError").setAttribute("data-visible", "false");
   document.getElementById("authModal").setAttribute("data-open", "true");
+
+  if (opts?.autoSubmit && savedCreds?.email && savedCreds?.password) {
+    const guard = loadJson(STORAGE_KEYS.GUARD, {});
+    const credHash = await sha256Hex(`${savedCreds.email.trim().toLowerCase()}:${savedCreds.password}`);
+    const elapsedMs = Date.now() - (guard.last_sso_attempt_ts || 0);
+    if (
+      (!guard.failed_cred_hash || guard.failed_cred_hash !== credHash) &&
+      (!guard.last_sso_attempt_ts || elapsedMs >= SSO_COOLDOWN_MS)
+    ) {
+      await executeAuthSubmission(
+        savedCreds.email.trim(),
+        savedCreds.password,
+        document.getElementById("rememberCredsCheckbox").checked
+      );
+    }
+  }
 }
 
 function closeAuthModal() {
@@ -710,7 +755,10 @@ async function handleAuthSubmit(ev) {
   const email = document.getElementById("techEmailInput").value.trim();
   const password = document.getElementById("techPasswordInput").value;
   const remember = document.getElementById("rememberCredsCheckbox").checked;
+  await executeAuthSubmission(email, password, remember);
+}
 
+async function executeAuthSubmission(email, password, remember) {
   // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
   const guard = loadJson(STORAGE_KEYS.GUARD, {});
   const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
@@ -871,7 +919,7 @@ window.__tryRecoverMobileAuthAttempt = tryRecoverMobileAuthAttempt;
 function bindEvents() {
   document.getElementById("syncNowBtn").addEventListener("click", () => runSync());
   document.getElementById("themeToggleBtn").addEventListener("click", () => toggleTheme());
-  document.getElementById("openAuthModalBtn").addEventListener("click", () => openAuthModal());
+  document.getElementById("openAuthModalBtn").addEventListener("click", () => openAuthModal({ autoSubmit: false }));
   document.getElementById("closeAuthModalBtn").addEventListener("click", () => closeAuthModal());
   document.getElementById("cancel2faBtn").addEventListener("click", () => closeAuthModal());
   document.getElementById("authForm").addEventListener("submit", handleAuthSubmit);

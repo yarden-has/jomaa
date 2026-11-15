@@ -1,4 +1,5 @@
-import { extractMoodleSesskey } from "./_lib/html-parsers.js";
+import { extractMoodleSesskey, applyMicrosoftLoginHint } from "./_lib/html-parsers.js";
+import { trySilentOidcRefresh } from "./moodle.js";
 
 const ATTEMPT_TTL_MS = 60_000;
 const TWO_FA_TIMEOUT_MS = 40_000;
@@ -156,6 +157,25 @@ export default async function authHandler(req, res) {
 
   let browser = null;
   try {
+    const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+    const initialCookies = normalizeCookiesForPlaywright(cookies);
+
+    // 0. Fast Path: Try pure-fetch silent OIDC refresh before cold-starting Chromium
+    if (initialCookies.length > 0) {
+      sendEvent({ type: "STATUS", message: "בודק חיבור מהיר מול שרתי הטכניון..." });
+      const silentRes = await trySilentOidcRefresh({
+        moodleUrl: cleanMoodleUrl,
+        cookies: initialCookies,
+        email
+      });
+      if (silentRes.ok && Array.isArray(silentRes.cookies)) {
+        storeAuthAttempt(attemptId, { status: "completed", cookies: silentRes.cookies });
+        sendEvent({ type: "SUCCESS", cookies: silentRes.cookies, silent: true });
+        res.end();
+        return;
+      }
+    }
+
     sendEvent({ type: "STATUS", message: "פותח חיבור מאובטח לטכניון..." });
     browser = await launchAuthBrowser();
     const context = await browser.newContext({
@@ -163,13 +183,11 @@ export default async function authHandler(req, res) {
       ignoreHTTPSErrors: true
     });
 
-    const initialCookies = normalizeCookiesForPlaywright(cookies);
     if (initialCookies.length > 0) {
       await context.addCookies(initialCookies);
     }
 
     const page = await context.newPage();
-    const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
 
     // 1. Check if existing cookies already grant a Moodle session
     await page.goto(`${cleanMoodleUrl}/my/`, { waitUntil: "domcontentloaded", timeout: 20000 });
@@ -196,6 +214,7 @@ export default async function authHandler(req, res) {
     });
 
     // Strict Single-Shot Step Flags
+    let loginHintApplied = false;
     let accountTileClicked = false;
     let emailSubmitted = false;
     let passwordSubmitted = false;
@@ -223,6 +242,17 @@ export default async function authHandler(req, res) {
           sendEvent({ type: "SUCCESS", cookies: finalCookies });
           res.end();
           return;
+        }
+      }
+
+      // Technion++ optimization: rewrite Microsoft OAuth URL with login_hint to skip email screen & animation
+      if (email && !loginHintApplied && !emailSubmitted && !passwordSubmitted) {
+        const hintedUrl = applyMicrosoftLoginHint(currentUrl, email);
+        if (hintedUrl) {
+          loginHintApplied = true;
+          sendEvent({ type: "STATUS", message: "מזהה חשבון טכניוני..." });
+          await page.goto(hintedUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+          continue;
         }
       }
 
@@ -304,21 +334,21 @@ export default async function authHandler(req, res) {
         sendEvent({ type: "STATUS", message: "מאמת סיסמה..." });
         const targetPasswd = passwdInput.first();
         // Wait briefly for Microsoft's slide-in animation & Knockout observable binding to settle
-        await page.waitForTimeout(450);
+        await page.waitForTimeout(loginHintApplied ? 200 : 450);
         if (typeof targetPasswd.click === "function") {
           await targetPasswd.click({ timeout: 2000 }).catch(() => {});
         }
         await targetPasswd.fill(password);
-        await page.waitForTimeout(250);
+        await page.waitForTimeout(200);
         if (typeof targetPasswd.inputValue === "function") {
           const currentVal = await targetPasswd.inputValue().catch(() => password);
           if (currentVal !== password) {
             await targetPasswd.fill(password);
-            await page.waitForTimeout(200);
+            await page.waitForTimeout(150);
           }
         }
         await page.locator("#idSIButton9").first().click();
-        await page.waitForTimeout(1800);
+        await page.waitForTimeout(1500);
         continue;
       }
 

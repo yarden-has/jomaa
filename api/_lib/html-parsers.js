@@ -32,6 +32,146 @@ export function extractMoodleSesskey(html) {
   return m[1];
 }
 
+export function applyMicrosoftLoginHint(urlStr, email) {
+  if (!urlStr || !email) return null;
+  const cleanEmail = String(email).trim();
+  if (!cleanEmail) return null;
+  try {
+    const u = new URL(urlStr);
+    if (!u.hostname.toLowerCase().endsWith("login.microsoftonline.com")) {
+      return null;
+    }
+    const p = u.pathname.toLowerCase();
+    if (
+      !p.includes("/oauth2/authorize") &&
+      !p.includes("/oauth2/v2.0/authorize") &&
+      !p.includes("/saml2")
+    ) {
+      return null;
+    }
+    const existingHint = u.searchParams.get("login_hint");
+    if (existingHint && existingHint.toLowerCase() === cleanEmail.toLowerCase() && !u.searchParams.has("prompt")) {
+      return null;
+    }
+    u.searchParams.delete("prompt");
+    u.searchParams.set("login_hint", cleanEmail);
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function extractMoodleCalendarExportProp(html) {
+  const raw = decodeHtmlEntities(String(html ?? ""));
+  const m =
+    raw.match(/id=["']calendarexporturl["'][^>]*value=["']([^"']+)["']/i) ||
+    raw.match(/value=["']([^"']*export_execute\.php\?[^"']+)["'][^>]*id=["']calendarexporturl["']/i) ||
+    raw.match(/export_execute\.php\?([^"'\s<>]+)/i);
+  if (!m) return null;
+  const urlOrQuery = m[1];
+  const userMatch = urlOrQuery.match(/(?:^|[?&])userid=(\d+)/i);
+  const tokenMatch = urlOrQuery.match(/(?:^|[?&])authtoken=([a-f0-9]+)/i);
+  if (!userMatch || !tokenMatch) return null;
+  return `userid=${userMatch[1]}&authtoken=${tokenMatch[1]}`;
+}
+
+export function parseMoodleIcsCalendar(
+  icsText,
+  coursesList = [],
+  moodleUrl = "https://moodle26.technion.ac.il",
+  nowTs = Math.floor(Date.now() / 1000)
+) {
+  const raw = String(icsText ?? "");
+  if (!raw.includes("BEGIN:VEVENT")) return [];
+
+  const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+  const courseMap = new Map();
+  if (Array.isArray(coursesList)) {
+    for (const c of coursesList) {
+      if (c?.course_key) {
+        courseMap.set(String(c.course_key), c);
+      }
+    }
+  }
+
+  const unfolded = raw.replace(/\r?\n[ \t]/g, "");
+  const blocks = unfolded.split("BEGIN:VEVENT").slice(1);
+  const results = [];
+  const seenIds = new Set();
+
+  for (const block of blocks) {
+    const uidMatch = block.match(/UID:(\d+)@/i);
+    const catMatch = block.match(/CATEGORIES:([^\r\n]+)/i);
+    const sumMatch = block.match(/SUMMARY:([^\r\n]+)/i);
+    const dtMatch = block.match(/DTSTART(?:;VALUE=DATE)?:(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})(Z)?)?/i);
+
+    if (!uidMatch || !catMatch || !sumMatch || !dtMatch) continue;
+
+    const eventId = uidMatch[1];
+    if (seenIds.has(eventId)) continue;
+
+    const rawSummary = sumMatch[1]
+      .replace(/\\n/g, " ")
+      .replace(/\\,/g, ",")
+      .replace(/\\;/g, ";")
+      .trim();
+
+    // Skip "opens" start-only events (same as Technion++ cal_moodle.ts)
+    if (/\bopens\)?$/i.test(rawSummary) || rawSummary.includes("נפתח ב")) {
+      continue;
+    }
+
+    const year = parseInt(dtMatch[1], 10);
+    const month = parseInt(dtMatch[2], 10);
+    const day = parseInt(dtMatch[3], 10);
+    const hour = dtMatch[4] !== undefined ? parseInt(dtMatch[4], 10) : 21;
+    const minute = dtMatch[5] !== undefined ? parseInt(dtMatch[5], 10) : 55;
+    const second = dtMatch[6] !== undefined ? parseInt(dtMatch[6], 10) : 0;
+
+    const dueTs = Math.floor(Date.UTC(year, month - 1, day, hour, minute, second) / 1000);
+    if (dueTs < nowTs - 14 * 86400) continue;
+
+    seenIds.add(eventId);
+    const rawCat = catMatch[1].trim();
+    const courseKey = extractCourseKey(rawCat);
+    const matchedCourse = courseMap.get(courseKey);
+    const courseName = matchedCourse?.fullname || rawCat;
+    const moodleCourseId = matchedCourse?.id ?? null;
+
+    const cleanTitle = rawSummary
+      .replace(/^יש להגיש את\s+/i, "")
+      .replace(/\s+is due$/i, "")
+      .trim();
+
+    const isOverdue = dueTs < nowTs;
+    const dueIso = new Date(dueTs * 1000).toISOString();
+
+    results.push({
+      id: `moodle:cal:${eventId}`,
+      cmid: String(eventId),
+      source: "Moodle",
+      course_key: courseKey,
+      moodle_course_id: moodleCourseId,
+      webwork_course_id: null,
+      course_name: courseName,
+      title: cleanTitle || rawSummary,
+      module: "assign",
+      open_state: isOverdue ? "closed" : "open",
+      start_timestamp: null,
+      start_iso: null,
+      due_timestamp: dueTs,
+      due_iso: dueIso,
+      completed: false,
+      overdue: isOverdue,
+      progress_text: isOverdue ? "באיחור / נסגר" : "פתוח להגשה",
+      raw_status: rawSummary,
+      url: `${cleanMoodleUrl}/calendar/view.php?view=day&course=${moodleCourseId || 1}&time=${dueTs}#event_${eventId}`
+    });
+  }
+
+  return results;
+}
+
 function extractActivityDatesRegion(html) {
   const raw = String(html ?? "");
   const openMatch = raw.match(/<div\b[^>]*\bdata-region=(?:"activity-dates"|'activity-dates')[^>]*>/i);

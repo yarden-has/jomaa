@@ -95,6 +95,38 @@ def test_html_parsers():
         const guestHtml = `<html><body class="notloggedin"><script>window.M = { cfg: { sesskey: "guestsess" } };</script></body></html>`;
         const guestSesskey = extractMoodleSesskey(guestHtml);
 
+        const hintedUrl = applyMicrosoftLoginHint(
+            "https://login.microsoftonline.com/f1502c4c-ee2e-411c-9715-c855f6753b84/oauth2/authorize?client_id=abc&prompt=login",
+            "student@campus.technion.ac.il"
+        );
+        const alreadyHinted = applyMicrosoftLoginHint(hintedUrl, "student@campus.technion.ac.il");
+
+        const exportHtml = `<input type="text" id="calendarexporturl" value="https://moodle26.technion.ac.il/calendar/export_execute.php?userid=54321&amp;authtoken=deadbeef123456&amp;preset_what=all&amp;preset_time=recentupcoming" />`;
+        const calProp = extractMoodleCalendarExportProp(exportHtml);
+
+        const icsSample = [
+            "BEGIN:VCALENDAR",
+            "BEGIN:VEVENT",
+            "UID:99901@moodle26.technion.ac.il",
+            "SUMMARY:יש להגיש את תרגיל בית 3",
+            "CATEGORIES:01040012_2627a",
+            "DTSTART:20261118T215900Z",
+            "END:VEVENT",
+            "BEGIN:VEVENT",
+            "UID:99902@moodle26.technion.ac.il",
+            "SUMMARY:בוחן 1 opens",
+            "CATEGORIES:01040012_2627a",
+            "DTSTART:20261118T100000Z",
+            "END:VEVENT",
+            "END:VCALENDAR"
+        ].join("\\r\\n");
+        const icsParsed = parseMoodleIcsCalendar(
+            icsSample,
+            [{ id: 601, course_key: "01040012", fullname: "חדו\\"א 1ת - 01040012" }],
+            "https://moodle26.technion.ac.il",
+            nowTs
+        );
+
         const courseHtml = `
           <ul>
             <li class="activity">
@@ -193,11 +225,18 @@ def test_html_parsers():
         const gradesMap = parseWebworkGradesPage(gradesHtml);
         const mergedSets = mergeWebworkGrades(wwSets, gradesMap);
 
-        return { sesskey, guestSesskey, courseParsed, subStatus, ltiForm, mergedSets };
+        return { sesskey, guestSesskey, hintedUrl, alreadyHinted, calProp, icsParsed, courseParsed, subStatus, ltiForm, mergedSets };
         """,
     )
     assert res["sesskey"] == "abc123sess"
     assert res["guestSesskey"] is None
+    assert "login_hint=student%40campus.technion.ac.il" in res["hintedUrl"]
+    assert "prompt=" not in res["hintedUrl"]
+    assert res["alreadyHinted"] is None
+    assert res["calProp"] == "userid=54321&authtoken=deadbeef123456"
+    assert len(res["icsParsed"]) == 1
+    assert res["icsParsed"][0]["title"] == "תרגיל בית 3"
+    assert res["icsParsed"][0]["course_key"] == "01040012"
     assert len(res["courseParsed"]["webworkLinks"]) == 1
     assert res["courseParsed"]["webworkLinks"][0]["launch_url"] == "https://moodle26.technion.ac.il/mod/lti/launch.php?id=68545"
     assert len(res["courseParsed"]["extraAssignments"]) == 2
@@ -251,6 +290,13 @@ def test_serverless_handlers():
                     url: "https://moodle26.technion.ac.il/my/",
                     headers: { getSetCookie: () => [] },
                     text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk99"}};</script></body>'
+                };
+            }
+            if (u.endsWith("/calendar/export.php")) {
+                return {
+                    url: u,
+                    headers: { getSetCookie: () => [] },
+                    text: async () => '<input id="calendarexporturl" value="https://moodle26.technion.ac.il/calendar/export_execute.php?userid=777&authtoken=abc999def&preset_what=all" />'
                 };
             }
             if (u.includes("core_calendar_get_action_events_by_timesort")) {
@@ -339,6 +385,70 @@ def test_serverless_handlers():
             nowTs: 1794000000
         });
 
+        // 2b. Test pure-fetch silent OIDC refresh when MoodleSession is expired but ESTSAUTHPersistent is valid
+        const mockFetchSilentOidc = async (url, opts = {}) => {
+            const u = String(url);
+            if (u.endsWith("/my/")) {
+                const cookieHdr = opts.headers?.Cookie || "";
+                if (cookieHdr.includes("MoodleSession=fresh_moodle")) {
+                    return {
+                        url: "https://moodle26.technion.ac.il/my/",
+                        headers: { get: () => null, getSetCookie: () => [] },
+                        text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk_refreshed"}};</script></body>'
+                    };
+                }
+                return {
+                    url: "https://moodle26.technion.ac.il/login/index.php",
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<body class="notloggedin"></body>'
+                };
+            }
+            if (u.includes("/auth/oidc/?source=loginpage")) {
+                return {
+                    status: 302,
+                    url: u,
+                    headers: {
+                        get: (k) => k.toLowerCase() === "location"
+                            ? "https://login.microsoftonline.com/f1502c4c/oauth2/authorize?client_id=1&prompt=login"
+                            : null,
+                        getSetCookie: () => []
+                    },
+                    text: async () => ""
+                };
+            }
+            if (u.includes("login.microsoftonline.com")) {
+                if (!u.includes("login_hint=student%40campus.technion.ac.il") || u.includes("prompt=")) {
+                    throw new Error("Expected login_hint to be injected and prompt removed on Microsoft OAuth URL: " + u);
+                }
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<form action="https://moodle26.technion.ac.il/auth/oidc/" method="POST"><input name="code" value="oidc_code_123"/><input name="state" value="st1"/></form>'
+                };
+            }
+            if (u === "https://moodle26.technion.ac.il/auth/oidc/" && opts.method === "POST") {
+                return {
+                    status: 302,
+                    url: u,
+                    headers: {
+                        get: (k) => k.toLowerCase() === "location" ? "https://moodle26.technion.ac.il/my/" : null,
+                        getSetCookie: () => ["MoodleSession=fresh_moodle; Path=/; Secure; HttpOnly"]
+                    },
+                    text: async () => ""
+                };
+            }
+            return mockFetchMoodle(url, opts);
+        };
+
+        const silentRefreshSync = await executeMoodleSync({
+            cookies: [{ name: "ESTSAUTHPersistent", value: "ms_pers_1", domain: "login.microsoftonline.com", path: "/" }],
+            email: "student@campus.technion.ac.il",
+            moodleUrl: "https://moodle26.technion.ac.il",
+            fetchImpl: mockFetchSilentOidc,
+            nowTs: 1794000000
+        });
+
         // 3. Test WeBWorK LTI launch + Sets & Grades orchestration (including 302 Set-Cookie on manual redirect)
         const mockFetchWw = async (url, opts = {}) => {
             const u = String(url);
@@ -393,15 +503,18 @@ def test_serverless_handlers():
             nowTs: 1794000000
         });
 
-        return { recovered1, recovered2, moodleResult, wwResult };
+        return { recovered1, recovered2, moodleResult, silentRefreshSync, wwResult };
         """,
     )
     assert res["recovered1"]["status"] == "completed"
     assert res["recovered2"]["status"] == "not_found"
     assert len(res["moodleResult"]["assignments"]) == 1
+    assert res["moodleResult"]["moodleCalProp"] == "userid=777&authtoken=abc999def"
     # Timeline assignment enriched with start_timestamp from course page!
     assert res["moodleResult"]["assignments"][0]["start_timestamp"] is not None
     assert len(res["moodleResult"]["webworkLinks"]) == 1
+    assert len(res["silentRefreshSync"]["assignments"]) == 1
+    assert any(c["name"] == "MoodleSession" and c["value"] == "fresh_moodle" for c in res["silentRefreshSync"]["cookies"])
     assert len(res["wwResult"]["assignments"]) == 1
     assert res["wwResult"]["assignments"][0]["completed"] is True
     assert res["wwResult"]["assignments"][0]["course_key"] == "01040012"
