@@ -394,9 +394,14 @@ def test_frontend_desktop_and_mobile():
         assert "40" in err_banner_text or "הזמן" in err_banner_text or "נקטע" in err_banner_text
         assert page.locator("#submitAuthBtn").is_disabled() is False
 
-        # 4. Verify Force Login button (#forceAuthBtn) bypasses failed_cred_hash lockout & 60s cooldown
+        # 4. Verify Force Login button (#forceAuthBtn) is hidden by default and only appears after a login error
         auth_mode["scenario"] = "stream_drop_recover"
         before_force_count = len(auth_post_bodies)
+        page.locator("#closeAuthModalBtn").click()
+        page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]')
+        assert page.locator("#forceAuthBtn").is_visible() is False
+
         page.evaluate(
             """async () => {
                 const email = "ios@campus.technion.ac.il";
@@ -411,10 +416,11 @@ def test_frontend_desktop_and_mobile():
                 }));
             }"""
         )
-        # Normal submit should be blocked by lockout guard
+        # Normal submit should be blocked by lockout guard and reveal #forceAuthBtn
         page.locator("#submitAuthBtn").click()
         assert len(auth_post_bodies) == before_force_count
         assert "הגנת נעילה" in page.locator("#authModalError").inner_text()
+        assert page.locator("#forceAuthBtn").is_visible() is True
 
         # Clicking Force Login (#forceAuthBtn) must bypass the guard and complete login
         page.locator("#forceAuthBtn").click()

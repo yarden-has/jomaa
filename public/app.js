@@ -683,6 +683,8 @@ async function openAuthModal(opts = {}) {
     document.getElementById("techPasswordInput").value = savedCreds.password;
   }
   setAuthLoading(false);
+  const forceBtn = document.getElementById("forceAuthBtn");
+  if (forceBtn) forceBtn.hidden = true;
   document.getElementById("authCredentialsView").hidden = false;
   document.getElementById("auth2faView").hidden = true;
   document.getElementById("authModalError").setAttribute("data-visible", "false");
@@ -719,7 +721,10 @@ function showAuthModalError(msg) {
   const submitBtn = document.getElementById("submitAuthBtn");
   if (submitBtn) submitBtn.disabled = false;
   const forceBtn = document.getElementById("forceAuthBtn");
-  if (forceBtn) forceBtn.disabled = false;
+  if (forceBtn) {
+    forceBtn.disabled = false;
+    forceBtn.hidden = false;
+  }
   const el = document.getElementById("authModalError");
   el.textContent = msg;
   el.setAttribute("data-visible", "true");
