@@ -669,7 +669,10 @@ function closeAuthModal() {
 }
 
 function showAuthModalError(msg) {
+  clearInterval(state.twoFaCountdownInterval);
   setAuthLoading(false);
+  const submitBtn = document.getElementById("submitAuthBtn");
+  if (submitBtn) submitBtn.disabled = false;
   const el = document.getElementById("authModalError");
   el.textContent = msg;
   el.setAttribute("data-visible", "true");
@@ -677,8 +680,17 @@ function showAuthModalError(msg) {
   document.getElementById("auth2faView").hidden = true;
 }
 
+function clearSsoCooldownOnTimeout() {
+  const guard = loadJson(STORAGE_KEYS.GUARD, {});
+  if (guard && guard.last_sso_attempt_ts) {
+    delete guard.last_sso_attempt_ts;
+    saveJson(STORAGE_KEYS.GUARD, guard);
+  }
+}
+
 function start2faCountdown(code, timeoutSeconds = 40) {
   setAuthLoading(false);
+  state.twoFaCountdownExpired = false;
   document.getElementById("authCredentialsView").hidden = true;
   document.getElementById("auth2faView").hidden = false;
   document.getElementById("auth2faCodeBox").textContent = code;
@@ -701,6 +713,11 @@ function start2faCountdown(code, timeoutSeconds = 40) {
     timerTextEl.textContent = `${remSec}s / ${timeoutSeconds}s`;
     if (remSec <= 0) {
       clearInterval(state.twoFaCountdownInterval);
+      state.twoFaCountdownExpired = true;
+      timerTextEl.textContent = "מאמת אישור מול השרת...";
+      if (state.activeAttemptId) {
+        tryRecoverMobileAuthAttempt(state.activeAttemptId, { onExhaustedShowTimeout: true });
+      }
     }
   }, 250);
 }
@@ -750,18 +767,22 @@ async function handleAuthSubmit(ev) {
   state.userEmail = email;
   const attemptId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   state.activeAttemptId = attemptId;
+  state.twoFaCountdownExpired = false;
 
   const submitBtn = document.getElementById("submitAuthBtn");
   submitBtn.disabled = true;
   document.getElementById("authModalError").setAttribute("data-visible", "false");
   setAuthLoading(true, "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין");
 
+  let handledTerminalEvent = false;
+
   try {
     const cookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    const userAgent = globalThis.navigator?.userAgent || "";
     const resp = await fetch("/api/auth", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ attemptId, email, password, cookies })
+      body: JSON.stringify({ attemptId, email, password, cookies, userAgent })
     });
 
     if (!resp.ok || !resp.body) {
@@ -790,9 +811,15 @@ async function handleAuthSubmit(ev) {
         } else if (event.type === "2FA_REQUIRED") {
           start2faCountdown(event.code || "אשר בנייד", event.timeoutSeconds || 40);
         } else if (event.type === "OTP_REQUIRED") {
+          handledTerminalEvent = true;
+          clearSsoCooldownOnTimeout();
           showAuthModalError(event.message || "לא ניתן היה להפעיל אימות מספר ב-Microsoft Authenticator.");
           return;
         } else if (event.type === "ERROR") {
+          handledTerminalEvent = true;
+          if (Array.isArray(event.partialCookies) && event.partialCookies.length > 0) {
+            saveJson(STORAGE_KEYS.COOKIES, event.partialCookies);
+          }
           if (event.isCredentialError) {
             saveJson(STORAGE_KEYS.GUARD, {
               failed_cred_hash: credHash,
@@ -800,19 +827,27 @@ async function handleAuthSubmit(ev) {
               failed_reason: event.error,
               last_sso_attempt_ts: Date.now()
             });
+          } else {
+            clearSsoCooldownOnTimeout();
           }
           showAuthModalError(event.error || "שגיאה באימות מול הטכניון.");
           return;
         } else if (event.type === "SUCCESS") {
+          handledTerminalEvent = true;
           await finalizeSuccessfulAuth(event.cookies || []);
           return;
         }
       }
     }
+
+    // If SSE stream closed cleanly (done: true) without a terminal event (common on iOS Safari app-switch), recover via polling
+    if (!handledTerminalEvent && state.activeAttemptId === attemptId) {
+      await tryRecoverMobileAuthAttempt(attemptId);
+    }
   } catch {
     // If stream dropped on mobile during app-switch to Authenticator, try recovery endpoint
-    if (state.activeAttemptId) {
-      await tryRecoverMobileAuthAttempt(state.activeAttemptId);
+    if (!handledTerminalEvent && state.activeAttemptId === attemptId) {
+      await tryRecoverMobileAuthAttempt(attemptId);
     }
   } finally {
     setAuthLoading(false);
@@ -832,7 +867,13 @@ async function finalizeSuccessfulAuth(newCookies) {
 let activeRecoveryAttemptId = null;
 
 async function tryRecoverMobileAuthAttempt(attemptId, opts = {}) {
-  if (!attemptId || activeRecoveryAttemptId === attemptId) return;
+  if (!attemptId) return;
+  if (activeRecoveryAttemptId === attemptId) {
+    if (opts.onExhaustedShowTimeout) {
+      state.twoFaCountdownExpired = true;
+    }
+    return;
+  }
   activeRecoveryAttemptId = attemptId;
   const intervalMs = opts.intervalMs ?? 1500;
   const maxAttempts = opts.maxAttempts ?? 8;
@@ -847,16 +888,32 @@ async function tryRecoverMobileAuthAttempt(attemptId, opts = {}) {
         return;
       }
       if (data.status === "error" && data.error) {
+        if (Array.isArray(data.partialCookies) && data.partialCookies.length > 0) {
+          saveJson(STORAGE_KEYS.COOKIES, data.partialCookies);
+        }
+        clearSsoCooldownOnTimeout();
         showAuthModalError(data.error);
         return;
       }
       if (data.status !== "pending" && data.status !== "2fa_required") {
-        return;
+        break;
       }
       await new Promise((r) => setTimeout(r, intervalMs));
     }
+
+    if (opts.onExhaustedShowTimeout || state.twoFaCountdownExpired) {
+      clearSsoCooldownOnTimeout();
+      showAuthModalError(
+        "תם הזמן לאישור האימות הדו-שלבי (40 שניות) או שהחיבור נקטע במעבר לאפליקציה. אם כבר אישרת ב-Authenticator, לחץ על 'התחבר וסנכרן' לחידוש מיידי."
+      );
+    }
   } catch {
-    // ignore recovery network error
+    if (opts.onExhaustedShowTimeout || state.twoFaCountdownExpired) {
+      clearSsoCooldownOnTimeout();
+      showAuthModalError(
+        "תם הזמן לאישור האימות הדו-שלבי (40 שניות) או שהחיבור נקטע במעבר לאפליקציה. אם כבר אישרת ב-Authenticator, לחץ על 'התחבר וסנכרן' לחידוש מיידי."
+      );
+    }
   } finally {
     if (activeRecoveryAttemptId === attemptId) {
       activeRecoveryAttemptId = null;

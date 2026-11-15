@@ -9,6 +9,7 @@ output/
 .superpowers/
 node_modules/
 .vercel/
+.worktrees/
 
 .vercel
 .env*
