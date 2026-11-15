@@ -718,6 +718,8 @@ function showAuthModalError(msg) {
   setAuthLoading(false);
   const submitBtn = document.getElementById("submitAuthBtn");
   if (submitBtn) submitBtn.disabled = false;
+  const forceBtn = document.getElementById("forceAuthBtn");
+  if (forceBtn) forceBtn.disabled = false;
   const el = document.getElementById("authModalError");
   el.textContent = msg;
   el.setAttribute("data-visible", "true");
@@ -772,32 +774,49 @@ async function handleAuthSubmit(ev) {
   const email = document.getElementById("techEmailInput").value.trim();
   const password = document.getElementById("techPasswordInput").value;
   const remember = document.getElementById("rememberCredsCheckbox").checked;
-  await executeAuthSubmission(email, password, remember);
+  await executeAuthSubmission(email, password, remember, { force: false });
 }
 
-async function executeAuthSubmission(email, password, remember) {
+async function handleForceAuthClick() {
+  const form = document.getElementById("authForm");
+  if (form && typeof form.reportValidity === "function" && !form.reportValidity()) {
+    return;
+  }
+  const email = document.getElementById("techEmailInput").value.trim();
+  const password = document.getElementById("techPasswordInput").value;
+  const remember = document.getElementById("rememberCredsCheckbox").checked;
+  if (!email || !password) return;
+  localStorage.removeItem(STORAGE_KEYS.GUARD);
+  await executeAuthSubmission(email, password, remember, { force: true });
+}
+
+async function executeAuthSubmission(email, password, remember, opts = {}) {
+  const force = Boolean(opts?.force);
   // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
-  const guard = loadJson(STORAGE_KEYS.GUARD, {});
+  const guard = force ? {} : loadJson(STORAGE_KEYS.GUARD, {});
   const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
 
   // Ignore false-positive empty-password errors caused by Microsoft slide-in transition
-  if (guard.failed_reason && /please enter your password|enter your password|נא להזין/i.test(guard.failed_reason)) {
+  if (
+    guard.failed_reason &&
+    /please enter your password|enter your password|נא להזין|הזן את הסיסמה|הזן סיסמה|להזין סיסמה/i.test(guard.failed_reason)
+  ) {
     delete guard.failed_cred_hash;
     delete guard.failed_reason;
     saveJson(STORAGE_KEYS.GUARD, guard);
   }
 
-  if (guard.failed_cred_hash && guard.failed_cred_hash === credHash) {
+  if (!force && guard.failed_cred_hash && guard.failed_cred_hash === credHash) {
     showAuthModalError(
-      `[הגנת נעילה] הסיסמה שהוזנה נדחתה בעבר על ידי Microsoft (${guard.failed_reason || "שגיאת אימות"}). כדי למנוע נעילת חשבון בטכניון, אנא עדכן את הסיסמה לפני ניסיון נוסף.`
+      `[הגנת נעילה] הסיסמה שהוזנה נדחתה בעבר על ידי Microsoft (${guard.failed_reason || "שגיאת אימות"}). כדי למנוע נעילת חשבון בטכניון, אנא עדכן את הסיסמה או לחץ על "כפה התחברות".`
     );
     return;
   }
 
   const elapsedMs = Date.now() - (guard.last_sso_attempt_ts || 0);
-  if (guard.last_sso_attempt_ts && elapsedMs < SSO_COOLDOWN_MS) {
+  if (!force && guard.last_sso_attempt_ts && elapsedMs < SSO_COOLDOWN_MS) {
     const waitSec = Math.ceil((SSO_COOLDOWN_MS - elapsedMs) / 1000);
-    showAuthModalError(`נא להמתין ${waitSec} שניות בין ניסיונות התחברות כדי למנוע חסימת אבטחה.`);
+    showAuthModalError(`נא להמתין ${waitSec} שניות בין ניסיונות התחברות כדי למנוע חסימת אבטחה (או לחץ על "כפה התחברות").`);
     return;
   }
 
@@ -818,7 +837,9 @@ async function executeAuthSubmission(email, password, remember) {
   state.twoFaCountdownExpired = false;
 
   const submitBtn = document.getElementById("submitAuthBtn");
+  const forceBtn = document.getElementById("forceAuthBtn");
   submitBtn.disabled = true;
+  if (forceBtn) forceBtn.disabled = true;
   document.getElementById("authModalError").setAttribute("data-visible", "false");
   setAuthLoading(true, "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין");
 
@@ -900,6 +921,7 @@ async function executeAuthSubmission(email, password, remember) {
   } finally {
     setAuthLoading(false);
     submitBtn.disabled = false;
+    if (forceBtn) forceBtn.disabled = false;
   }
 }
 
@@ -980,6 +1002,7 @@ function bindEvents() {
   document.getElementById("closeAuthModalBtn").addEventListener("click", () => closeAuthModal());
   document.getElementById("cancel2faBtn").addEventListener("click", () => closeAuthModal());
   document.getElementById("authForm").addEventListener("submit", handleAuthSubmit);
+  document.getElementById("forceAuthBtn")?.addEventListener("click", handleForceAuthClick);
 
   document.getElementById("copy2faCodeBtn").addEventListener("click", () => {
     const code = document.getElementById("auth2faCodeBox").textContent.trim();

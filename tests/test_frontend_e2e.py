@@ -394,6 +394,33 @@ def test_frontend_desktop_and_mobile():
         assert "40" in err_banner_text or "הזמן" in err_banner_text or "נקטע" in err_banner_text
         assert page.locator("#submitAuthBtn").is_disabled() is False
 
+        # 4. Verify Force Login button (#forceAuthBtn) bypasses failed_cred_hash lockout & 60s cooldown
+        auth_mode["scenario"] = "stream_drop_recover"
+        before_force_count = len(auth_post_bodies)
+        page.evaluate(
+            """async () => {
+                const email = "ios@campus.technion.ac.il";
+                const password = "secret123";
+                const data = new TextEncoder().encode(`${email}:${password}`);
+                const hashBuf = await crypto.subtle.digest("SHA-256", data);
+                const credHash = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, "0")).join("");
+                localStorage.setItem("technion_login_guard_v1", JSON.stringify({
+                    failed_cred_hash: credHash,
+                    failed_reason: "Invalid password",
+                    last_sso_attempt_ts: Date.now()
+                }));
+            }"""
+        )
+        # Normal submit should be blocked by lockout guard
+        page.locator("#submitAuthBtn").click()
+        assert len(auth_post_bodies) == before_force_count
+        assert "הגנת נעילה" in page.locator("#authModalError").inner_text()
+
+        # Clicking Force Login (#forceAuthBtn) must bypass the guard and complete login
+        page.locator("#forceAuthBtn").click()
+        page.wait_for_function("() => document.getElementById('authModal').getAttribute('data-open') === 'false'", timeout=5000)
+        assert len(auth_post_bodies) == before_force_count + 1
+
         browser.close()
 
 

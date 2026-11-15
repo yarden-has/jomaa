@@ -391,7 +391,10 @@ export default async function authHandler(req, res) {
         if ((await loc.count()) > 0 && (await loc.first().isVisible())) {
           const errText = (await loc.first().innerText()).trim();
           if (errText) {
-            const isEmptyPassPrompt = /please enter your password|enter your password|נא להזין את הסיסמה|הזן סיסמה/i.test(errText);
+            const isEmptyPassPrompt =
+              /please enter your password|enter your password|נא להזין את הסיסמה|הזן את הסיסמה|הזן סיסמה|להזין סיסמה/i.test(
+                errText
+              );
             if (isEmptyPassPrompt && password && passwordAttempts < 3) {
               // Microsoft's slide-in transition cleared the password input before submit; retry filling
               passwordSubmitted = false;
