@@ -24,6 +24,13 @@ export const TASK_EXCLUSION_RULES = [
         .join(" ");
       return /מילואים|מלואים|miluim|reserve\s+duty/i.test(combined);
     }
+  },
+  {
+    id: "exclude-sandbox",
+    description: "Hide Sandbox practice/demo tasks (e.g., Gradescope Sandbox)",
+    matches(task) {
+      return /\bsandbox\b/i.test(String(task?.title || ""));
+    }
   }
 ];
 

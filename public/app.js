@@ -36,6 +36,7 @@ function compareTaskTitlesNatural(a, b) {
 function isExcludedClientTask(task) {
   if (!task || typeof task !== "object") return true;
   if (String(task.modname || "").toLowerCase() === "zoom") return true;
+  if (/\bsandbox\b/i.test(String(task.title || ""))) return true;
   const text = `${task.title || ""} ${task.raw_status || ""}`;
   return /מילואים|מלואים|miluim|reserve\s+duty/i.test(text);
 }
@@ -216,9 +217,13 @@ function getStatusBadgeClass(task, nowSec) {
 }
 
 function getSourceBadgeHtml(source) {
-  return source === "WeBWorK"
-    ? '<span class="badge badge-source-ww">WeBWorK</span>'
-    : '<span class="badge badge-source-moodle">Moodle</span>';
+  if (source === "WeBWorK") {
+    return '<span class="badge badge-source-ww">WeBWorK</span>';
+  }
+  if (source === "Gradescope") {
+    return '<span class="badge badge-source-gs">Gradescope</span>';
+  }
+  return '<span class="badge badge-source-moodle">Moodle</span>';
 }
 
 function formatDateCellHtml(displayStr) {
@@ -603,14 +608,13 @@ async function runSync() {
     state.assignments = [...moodleTasks];
     renderDashboard();
 
-    // Step 2: Fetch WeBWorK courses in parallel
-    const wwLinks = moodleData.webworkLinks || [];
-    if (wwLinks.length > 0) {
-      setSyncBanner(true, `טוען מטלות וציונים מ-WeBWorK (${wwLinks.length} קורסים)...`);
-      const wwResults = await Promise.all(
-        wwLinks.map(async (link) => {
+    // Step 2: Fetch WeBWorK & Gradescope courses in parallel
+    const syncExternalTool = async (endpoint, links) => {
+      if (!links.length) return [];
+      const results = await Promise.all(
+        links.map(async (link) => {
           try {
-            const resp = await fetch("/api/webwork", {
+            const resp = await fetch(endpoint, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ cookies, link })
@@ -622,18 +626,33 @@ async function runSync() {
           }
         })
       );
-
-      const wwTasks = [];
-      for (const res of wwResults) {
+      const tasks = [];
+      for (const res of results) {
         if (Array.isArray(res.assignments)) {
-          wwTasks.push(...res.assignments.filter(t => !isExcludedClientTask(t)));
+          tasks.push(...res.assignments.filter(t => !isExcludedClientTask(t)));
         }
         if (Array.isArray(res.cookies) && res.cookies.length > 0) {
           cookies = res.cookies;
         }
       }
+      return tasks;
+    };
+
+    const wwLinks = moodleData.webworkLinks || [];
+    const gsLinks = moodleData.gradescopeLinks || [];
+    if (wwLinks.length > 0 || gsLinks.length > 0) {
+      const sourcesLabel = [
+        wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
+        gsLinks.length > 0 ? `Gradescope (${gsLinks.length})` : ""
+      ].filter(Boolean).join(" ו-");
+      setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
+
+      const [wwTasks, gsTasks] = await Promise.all([
+        syncExternalTool("/api/webwork", wwLinks),
+        syncExternalTool("/api/gradescope", gsLinks)
+      ]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
-      state.assignments = [...moodleTasks, ...wwTasks];
+      state.assignments = [...moodleTasks, ...wwTasks, ...gsTasks];
     }
 
     state.fetchedAt = new Date().toISOString();

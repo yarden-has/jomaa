@@ -645,6 +645,245 @@ def test_ios_auth_mitigations_and_deadline_grace():
     assert res["passwdMatchOnPasswdScreen"] == 1
 
 
+def test_gradescope_parsing_and_sync():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "gradescope.js",
+        ],
+        """
+        const nowTs = 1794000000; // 2026-11-06T22:40:00Z -> ~2026-11-07T00:40+02:00
+        const moodleCourseHtml = `
+          <ul>
+            <li class="activity">
+              <div class="activity-item">
+                <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=88123">
+                  <span class="instancename">Gradescope</span>
+                </a>
+              </div>
+            </li>
+            <li class="activity">
+              <div class="activity-item">
+                <a href="https://www.gradescope.com/courses/777111">גריידסקופ</a>
+              </div>
+            </li>
+          </ul>
+        `;
+        const courseParsed = parseMoodleCoursePage(
+            moodleCourseHtml,
+            { id: 700, fullname: "מבוא למדעי המחשב ח' - 02340114" },
+            "https://moodle26.technion.ac.il",
+            nowTs
+        );
+
+        const gsHtml = `
+          <html>
+            <body>
+              <h1 class="courseHeader--title">Intro to CS (02340114)</h1>
+              <table id="assignments-student-table">
+                <thead>
+                  <tr role="row"><th>Name</th><th>Status</th><th>Released / Due</th></tr>
+                </thead>
+                <tbody>
+                  <tr role="row">
+                    <th class="table--primaryLink" scope="row">
+                      <a href="/courses/777111/assignments/1001/submissions/555">HW1 - Basics</a>
+                    </th>
+                    <td class="submissionStatus">10.0 / 10.0</td>
+                    <td>
+                      <div class="submissionTimeChart">
+                        <time class="submissionTimeChart--releaseDate" datetime="2026-11-01T08:00:00+02:00">Nov 01</time>
+                        <time class="submissionTimeChart--dueDate" datetime="2026-11-10T23:59:00+02:00">Nov 10</time>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr role="row">
+                    <th class="table--primaryLink" scope="row">
+                      <button class="js-submitAssignment" data-assignment-id="1002">HW2 - Recursion</button>
+                    </th>
+                    <td class="submissionStatus">No Submission</td>
+                    <td>
+                      <div class="submissionTimeChart">
+                        <time class="submissionTimeChart--releaseDate" datetime="2026-11-05T08:00:00+02:00">Nov 05</time>
+                        <time class="submissionTimeChart--dueDate" datetime="2026-11-18T23:59:00+02:00">Nov 18</time>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr role="row">
+                    <th class="table--primaryLink" scope="row">
+                      <button class="js-submitAssignment" data-assignment-id="1003">Sandbox</button>
+                    </th>
+                    <td class="submissionStatus">No Submission</td>
+                    <td>
+                      <div class="submissionTimeChart">
+                        <time class="submissionTimeChart--releaseDate" datetime="2026-11-01T08:00:00+02:00">Nov 01</time>
+                        <time class="submissionTimeChart--dueDate" datetime="2026-12-30T23:59:00+02:00">Dec 30</time>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr role="row">
+                    <th class="table--primaryLink" scope="row">HW3 - Trees</th>
+                    <td class="submissionStatus">No Submission</td>
+                    <td>
+                      <div class="submissionTimeChart">
+                        <time class="submissionTimeChart--releaseDate" datetime="2026-11-25T08:00:00+02:00">Nov 25</time>
+                        <time class="submissionTimeChart--dueDate" datetime="2026-12-05T23:59:00+02:00">Dec 05</time>
+                      </div>
+                    </td>
+                  </tr>
+                  <tr role="row" class="dropzonePreview--fileNameHeader"><th colspan="3"></th></tr>
+                </tbody>
+              </table>
+            </body>
+          </html>
+        `;
+
+        const parsedGs = parseGradescopeCoursePage(
+            gsHtml,
+            "https://www.gradescope.com/courses/777111",
+            {
+                moodle_course_id: 700,
+                course_name: "מבוא למדעי המחשב ח' - 02340114",
+                launch_url: "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123"
+            },
+            nowTs
+        );
+        const filteredGs = filterExcludedTasks(parsedGs);
+
+        // Test executeGradescopeSync LTI 1.3 multi-step form handshake
+        const mockFetchGs = async (url, opts = {}) => {
+            const u = String(url);
+            if (u.includes("/mod/lti/launch.php")) {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<form id="ltiLaunchForm" action="https://www.gradescope.com/lti/v1_3/login" method="POST"><input name="iss" value="https://moodle26.technion.ac.il"/></form>'
+                };
+            }
+            if (u.includes("/lti/v1_3/login")) {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<form action="https://moodle26.technion.ac.il/mod/lti/auth.php" method="POST"><input name="state" value="s123"/></form>'
+                };
+            }
+            if (u.includes("/mod/lti/auth.php")) {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<form action="https://www.gradescope.com/lti/v1_3/launch" method="POST"><input name="id_token" value="jwt.tok"/></form>'
+                };
+            }
+            if (u.includes("/lti/v1_3/launch")) {
+                return {
+                    status: 302,
+                    url: u,
+                    headers: {
+                        get: (k) => String(k).toLowerCase() === "location" ? "https://www.gradescope.com/courses/777111/assignments/1002" : null,
+                        getSetCookie: () => ["_gradescope_session=gs_sess_1; Path=/; HttpOnly"]
+                    },
+                    text: async () => ""
+                };
+            }
+            if (u === "https://www.gradescope.com/courses/777111/assignments/1002") {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => "<html><body>Assignment 1002 detail page</body></html>"
+                };
+            }
+            if (u === "https://www.gradescope.com/courses/777111") {
+                const hdr = (opts.headers && (opts.headers.Cookie || opts.headers.cookie)) || "";
+                if (!hdr.includes("_gradescope_session=gs_sess_1")) {
+                    throw new Error("Missing _gradescope_session cookie: " + hdr);
+                }
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => gsHtml
+                };
+            }
+            return { status: 404, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => "" };
+        };
+
+        const syncRes = await executeGradescopeSync({
+            cookies: [{ name: "MoodleSession", value: "m1", domain: "moodle26.technion.ac.il", path: "/" }],
+            link: courseParsed.gradescopeLinks[0],
+            fetchImpl: mockFetchGs,
+            nowTs
+        });
+
+        return { courseParsed, parsedGs, filteredGs, syncRes };
+        """,
+    )
+    assert len(res["courseParsed"]["gradescopeLinks"]) == 2
+    assert res["courseParsed"]["gradescopeLinks"][0]["launch_url"] == "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123"
+    assert len(res["parsedGs"]) == 4  # Includes Sandbox before filtering
+    assert len(res["filteredGs"]) == 3  # Sandbox excluded!
+    assert all("sandbox" not in t["title"].lower() for t in res["filteredGs"])
+
+    hw1, hw2, hw3 = res["filteredGs"]
+    assert hw1["source"] == "Gradescope"
+    assert hw1["course_key"] == "02340114"
+    assert hw1["completed"] is True
+    assert "10.0 / 10.0" in hw1["progress_text"]
+    assert hw1["start_timestamp"] is not None
+    assert hw1["due_timestamp"] is not None
+
+    assert hw2["completed"] is False
+    assert hw2["open_state"] == "open"
+    assert hw2["url"] == "https://www.gradescope.com/courses/777111/assignments/1002"
+
+    assert hw3["open_state"] == "not_open"
+    assert hw3["progress_text"] == "טרם נפתח"
+
+    assert len(res["syncRes"]["assignments"]) == 3
+    assert any(c["name"] == "_gradescope_session" for c in res["syncRes"]["cookies"])
+
+    # Also test Python scraper's parse_gradescope_course_page directly
+    import sys
+    sys.path.insert(0, str(ROOT / ".agents" / "skills" / "technion-assignments" / "scripts"))
+    import fetch_assignments as fa
+    py_gs_html = """
+      <table id="assignments-student-table">
+        <thead><tr role="row"><th>Name</th><th>Status</th><th>Dates</th></tr></thead>
+        <tbody>
+          <tr role="row">
+            <th class="table--primaryLink"><a href="/courses/777111/assignments/1001">HW1</a></th>
+            <td>10.0 / 10.0</td>
+            <td>
+              <time class="submissionTimeChart--releaseDate" datetime="2026-11-01T08:00:00+02:00"></time>
+              <time class="submissionTimeChart--dueDate" datetime="2026-11-18T23:59:00+02:00"></time>
+            </td>
+          </tr>
+          <tr role="row">
+            <th class="table--primaryLink"><button class="js-submitAssignment" data-assignment-id="1003">Sandbox</button></th>
+            <td>No Submission</td>
+            <td><time class="submissionTimeChart--dueDate" datetime="2026-12-30T23:59:00+02:00"></time></td>
+          </tr>
+        </tbody>
+      </table>
+    """
+    py_sets = fa.parse_gradescope_course_page(
+        py_gs_html,
+        "https://www.gradescope.com/courses/777111",
+        "מבוא למדעי המחשב ח' - 02340114",
+        include_closed=True,
+    )
+    assert len(py_sets) == 1
+    assert py_sets[0]["title"] == "HW1"
+    assert py_sets[0]["source"] == "Gradescope"
+    assert py_sets[0]["completed"] is True
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
@@ -654,3 +893,5 @@ if __name__ == "__main__":
     print("PASS: test_serverless_handlers")
     test_ios_auth_mitigations_and_deadline_grace()
     print("PASS: test_ios_auth_mitigations_and_deadline_grace")
+    test_gradescope_parsing_and_sync()
+    print("PASS: test_gradescope_parsing_and_sync")

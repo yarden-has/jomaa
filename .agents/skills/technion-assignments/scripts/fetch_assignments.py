@@ -530,7 +530,7 @@ def fetch_moodle_data(
     moodle_url: str,
     include_closed: bool = False,
     refresh_courses: bool = False,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Fetch enrolled courses, Moodle upcoming assignments/events, and discover WeBWorK links.
     Uses cached WeBWorK links when available to avoid crawling every course page on every run.
@@ -637,7 +637,7 @@ def fetch_moodle_data(
     except Exception as exc:
         log(f"[MOODLE] Warning: could not fetch courses via AJAX: {exc}")
 
-    # 3. Check if we already have cached WeBWorK links and extra course-page assignments
+    # 3. Check if we already have cached WeBWorK & Gradescope links and extra course-page assignments
     current_course_ids = sorted(c["id"] for c in courses)
     if WW_CACHE_FILE.exists() and not refresh_courses:
         try:
@@ -645,9 +645,11 @@ def fetch_moodle_data(
             if (
                 cache_obj.get("course_ids") == current_course_ids
                 and cache_obj.get("webwork_links") is not None
+                and "gradescope_links" in cache_obj
                 and "extra_moodle_assignments" in cache_obj
             ):
                 cached_links = cache_obj["webwork_links"]
+                cached_gs_links = cache_obj.get("gradescope_links", [])
                 for extra_item in cache_obj.get("extra_moodle_assignments", []):
                     href = extra_item.get("url", "")
                     already_found = any(
@@ -658,17 +660,69 @@ def fetch_moodle_data(
                     if not already_found:
                         moodle_assignments.append(extra_item)
                 log(
-                    f"[MOODLE] Using {len(cached_links)} cached WeBWorK link(s) from {WW_CACHE_FILE.name} "
+                    f"[MOODLE] Using {len(cached_links)} cached WeBWorK and {len(cached_gs_links)} Gradescope link(s) from {WW_CACHE_FILE.name} "
                     f"(pass --refresh-courses to re-scan Moodle course pages)."
                 )
-                return courses, moodle_assignments, cached_links
+                return courses, moodle_assignments, cached_links, cached_gs_links
         except Exception:
             pass
 
-    # 4. Scan each active course page politely to discover WeBWorK links and extra assignments
+    # 4. Scan each active course page politely to discover WeBWorK/Gradescope links and extra assignments
     webwork_links: list[dict[str, Any]] = []
+    gradescope_links: list[dict[str, Any]] = []
     extra_moodle_assignments: list[dict[str, Any]] = []
     seen_ww_urls: set[str] = set()
+    seen_gs_urls: set[str] = set()
+
+    tool_specs = [
+        {
+            "links": webwork_links,
+            "seen": seen_ww_urls,
+            "domain": "webwork.technion.ac.il",
+            "keywords": ("webwork", "וובוורק", "ווב-וורק"),
+            "default_label": "WeBWorK",
+        },
+        {
+            "links": gradescope_links,
+            "seen": seen_gs_urls,
+            "domain": "gradescope.com",
+            "keywords": ("gradescope", "גריידסקופ", "גרייד-סקופ"),
+            "default_label": "Gradescope",
+        },
+    ]
+
+    def record_tool_link(spec: dict[str, Any], cid: Any, cname: str, href: str, label: str, is_lti: bool, is_direct: bool) -> None:
+        if not href or href in spec["seen"]:
+            return
+        spec["seen"].add(href)
+        if is_direct:
+            spec["links"].append(
+                {
+                    "course_id": cid,
+                    "course_name": cname,
+                    "link_text": label or spec["default_label"],
+                    "url": href,
+                    "type": "direct",
+                }
+            )
+            return
+        m_id = re.search(r"[?&]id=(\d+)", href)
+        cmid = m_id.group(1) if m_id else None
+        launch_url = (
+            f"{moodle_url}/mod/lti/launch.php?id={cmid}"
+            if (is_lti and cmid)
+            else href
+        )
+        spec["links"].append(
+            {
+                "course_id": cid,
+                "course_name": cname,
+                "link_text": label or spec["default_label"],
+                "url": href,
+                "launch_url": launch_url,
+                "type": "lti" if is_lti else "url_mod",
+            }
+        )
 
     for idx, course in enumerate(courses):
         if idx > 0:
@@ -683,29 +737,16 @@ def fetch_moodle_data(
             html = page.content()
             soup = BeautifulSoup(html, "html.parser")
 
-            # A. Direct WeBWorK URLs on the course page
+            # A. Direct WeBWorK / Gradescope URLs on the course page
             for a_tag in soup.find_all("a", href=True):
                 href = a_tag["href"].strip()
                 text = a_tag.get_text(" ", strip=True)
-                if "webwork.technion.ac.il" in href.lower():
-                    if href not in seen_ww_urls:
-                        seen_ww_urls.add(href)
-                        webwork_links.append(
-                            {
-                                "course_id": cid,
-                                "course_name": cname,
-                                "link_text": text or "WeBWorK",
-                                "url": href,
-                                "type": "direct",
-                            }
-                        )
+                low_href = href.lower()
+                for spec in tool_specs:
+                    if spec["domain"] in low_href:
+                        record_tool_link(spec, cid, cname, href, text, is_lti=False, is_direct=True)
 
-            # B. Moodle LTI or URL activities that explicitly match WeBWorK keywords
-            ww_keywords = (
-                "webwork",
-                "וובוורק",
-                "ווב-וורק",
-            )
+            # B. Moodle LTI or URL activities that match WeBWorK / Gradescope keywords
             for activity in soup.select("li.activity, div.activity-item"):
                 a_tag = activity.find("a", href=True)
                 if not a_tag:
@@ -723,26 +764,10 @@ def fetch_moodle_data(
                 is_lti = "/mod/lti/view.php" in href
                 is_url_mod = "/mod/url/view.php" in href
 
-                if (is_lti or is_url_mod) and any(k in low_text for k in ww_keywords):
-                    if href not in seen_ww_urls:
-                        seen_ww_urls.add(href)
-                        m_id = re.search(r"[?&]id=(\d+)", href)
-                        cmid = m_id.group(1) if m_id else None
-                        launch_url = (
-                            f"{moodle_url}/mod/lti/launch.php?id={cmid}"
-                            if (is_lti and cmid)
-                            else href
-                        )
-                        webwork_links.append(
-                            {
-                                "course_id": cid,
-                                "course_name": cname,
-                                "link_text": act_name,
-                                "url": href,
-                                "launch_url": launch_url,
-                                "type": "lti" if is_lti else "url_mod",
-                            }
-                        )
+                if is_lti or is_url_mod:
+                    for spec in tool_specs:
+                        if any(k in low_text for k in spec["keywords"]):
+                            record_tool_link(spec, cid, cname, href, act_name, is_lti=is_lti, is_direct=False)
 
                 # C. Check for course-page assignments with activity-dates not in timeline
                 if (
@@ -823,6 +848,7 @@ def fetch_moodle_data(
                     "updated_at": dt.datetime.now().astimezone().isoformat(),
                     "course_ids": current_course_ids,
                     "webwork_links": webwork_links,
+                    "gradescope_links": gradescope_links,
                     "extra_moodle_assignments": extra_moodle_assignments,
                 },
                 ensure_ascii=False,
@@ -831,7 +857,7 @@ def fetch_moodle_data(
             encoding="utf-8",
         )
 
-    return courses, moodle_assignments, webwork_links
+    return courses, moodle_assignments, webwork_links, gradescope_links
 
 
 HEBREW_MONTHS = {
@@ -1303,6 +1329,197 @@ def fetch_webwork_assignments(
     return all_sets
 
 
+def _parse_iso_ts(iso_str: str | None) -> int | None:
+    if not iso_str:
+        return None
+    try:
+        normalized = iso_str.strip().replace("Z", "+00:00")
+        return int(dt.datetime.fromisoformat(normalized).timestamp())
+    except Exception:
+        return None
+
+
+def parse_gradescope_course_page(
+    html: str,
+    page_url: str,
+    course_name: str = "",
+    course_id: Any = None,
+    launch_url: str | None = None,
+    include_closed: bool = False,
+) -> list[dict[str, Any]]:
+    """Parse a Gradescope student course page into normalized assignment dicts."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    now_ts = int(dt.datetime.now(dt.timezone.utc).timestamp())
+
+    m_cid = re.search(r"/courses/(\d+)", page_url or "")
+    gs_course_id = m_cid.group(1) if m_cid else None
+    base_course_url = (
+        urljoin(page_url, f"/courses/{gs_course_id}") if gs_course_id else page_url
+    )
+
+    tbody = soup.find("tbody")
+    rows = (tbody or soup).find_all("tr", attrs={"role": "row"})
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        if row.select_one(".dropzonePreview--fileNameHeader"):
+            continue
+        cells = row.find_all(["th", "td"], recursive=False)
+        if len(cells) < 2:
+            continue
+
+        col0 = cells[0]
+        col1 = cells[1]
+        col2 = cells[2] if len(cells) > 2 else None
+
+        title = col0.get_text(" ", strip=True)
+        if not title or re.search(r"\bsandbox\b", title, re.IGNORECASE):
+            continue
+
+        assign_url = base_course_url
+        a_tag = col0.find("a", href=True)
+        btn_tag = col0.find("button", attrs={"data-assignment-id": True})
+        if a_tag:
+            assign_url = urljoin(page_url, a_tag["href"].strip())
+        elif btn_tag and gs_course_id:
+            assign_id = btn_tag["data-assignment-id"].strip()
+            assign_url = urljoin(page_url, f"/courses/{gs_course_id}/assignments/{assign_id}")
+
+        start_ts: int | None = None
+        due_ts: int | None = None
+        if col2 is not None:
+            rel_el = col2.select_one("time.submissionTimeChart--releaseDate")
+            if rel_el and rel_el.get("datetime"):
+                start_ts = _parse_iso_ts(rel_el["datetime"])
+            due_els = col2.select("time.submissionTimeChart--dueDate")
+            if due_els and due_els[0].get("datetime"):
+                due_ts = _parse_iso_ts(due_els[0]["datetime"])
+
+        raw_status = col1.get_text(" ", strip=True)
+        grade_match = re.search(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", raw_status)
+        completed = False
+        progress = "Not Submitted"
+        if grade_match:
+            completed = True
+            progress = f"{grade_match.group(1)} / {grade_match.group(2)}"
+        elif re.search(r"submitted|graded|complete", raw_status, re.I) and not re.search(
+            r"no\s+submission|unsubmitted|not\s+submitted", raw_status, re.I
+        ):
+            completed = True
+            progress = "Submitted"
+        elif raw_status:
+            progress = raw_status
+
+        open_state = "open"
+        if start_ts and now_ts < start_ts:
+            open_state = "not_open"
+        elif due_ts and now_ts > due_ts:
+            open_state = "closed"
+
+        if not include_closed and open_state == "closed":
+            continue
+
+        due_iso = (
+            dt.datetime.fromtimestamp(due_ts, tz=dt.timezone.utc).astimezone().isoformat()
+            if due_ts
+            else None
+        )
+        due_display = (
+            dt.datetime.fromtimestamp(due_ts, tz=dt.timezone.utc)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+            if due_ts
+            else progress
+        )
+
+        results.append(
+            {
+                "source": "Gradescope",
+                "course_id": course_id,
+                "gradescope_course_id": gs_course_id,
+                "course_name": course_name,
+                "title": title,
+                "open_state": open_state,
+                "start_timestamp": start_ts,
+                "due_timestamp": due_ts,
+                "due_iso": due_iso,
+                "due_display": due_display,
+                "completed": completed,
+                "progress": progress,
+                "raw_status": raw_status,
+                "url": assign_url,
+                "launch_url": launch_url or base_course_url,
+            }
+        )
+
+    return results
+
+
+def fetch_gradescope_assignments(
+    page: Page,
+    gs_links: list[dict[str, Any]],
+    include_closed: bool = False,
+) -> list[dict[str, Any]]:
+    """Follow each discovered Gradescope link from Moodle (LTI 1.3 or direct) and extract tasks."""
+    if not gs_links:
+        return []
+
+    all_tasks: list[dict[str, Any]] = []
+    seen_gs_courses: set[str] = set()
+
+    for idx, link in enumerate(gs_links):
+        if idx > 0:
+            polite_delay(1.0, 2.0)
+
+        cname = link.get("course_name", "")
+        cid = link.get("course_id")
+        target_url = link.get("launch_url") or link.get("url")
+        if not target_url:
+            continue
+
+        log(f"[GRADESCOPE] Opening {cname} via {target_url}...")
+        try:
+            page.goto(target_url, wait_until="domcontentloaded", timeout=30000)
+            try:
+                page.wait_for_url(re.compile(r"gradescope\.com"), timeout=15000)
+            except Exception:
+                pass
+            page.wait_for_load_state("domcontentloaded", timeout=15000)
+            polite_delay(1.0, 1.8)
+
+            current_url = page.url
+            m_sub = re.match(r"^(https?://[^/]+/courses/\d+)/assignments/", current_url)
+            if m_sub:
+                page.goto(m_sub.group(1), wait_until="domcontentloaded", timeout=30000)
+                polite_delay(0.8, 1.4)
+                current_url = page.url
+
+            if "gradescope.com" not in current_url.lower():
+                log(f"[GRADESCOPE] Warning: did not reach gradescope.com for {cname} (landed on {current_url}).")
+                continue
+
+            m_cid = re.search(r"/courses/(\d+)", current_url)
+            gs_cid = m_cid.group(1) if m_cid else current_url
+            if gs_cid in seen_gs_courses:
+                continue
+            seen_gs_courses.add(gs_cid)
+
+            tasks = parse_gradescope_course_page(
+                page.content(),
+                current_url,
+                course_name=cname,
+                course_id=cid,
+                launch_url=link.get("url") or target_url,
+                include_closed=include_closed,
+            )
+            log(f"[GRADESCOPE] Found {len(tasks)} assignment(s) in {cname}.")
+            all_tasks.extend(tasks)
+        except Exception as exc:
+            log(f"[GRADESCOPE] Warning: failed to inspect {target_url}: {exc}")
+
+    return all_tasks
+
+
 def format_summary_table(items: list[dict[str, Any]]) -> str:
     """Format assignments into a clean human-readable markdown summary."""
     if not items:
@@ -1377,7 +1594,7 @@ def main() -> int:
                 page, moodle_url, email, password, force_login=args.force_login
             )
             save_session_cookies(context)
-            courses, moodle_assignments, ww_links = fetch_moodle_data(
+            courses, moodle_assignments, ww_links, gs_links = fetch_moodle_data(
                 page,
                 moodle_url,
                 include_closed=args.include_closed,
@@ -1391,11 +1608,16 @@ def main() -> int:
                 email,
                 include_closed=args.include_closed,
             )
+            gs_assignments = fetch_gradescope_assignments(
+                page,
+                gs_links,
+                include_closed=args.include_closed,
+            )
             save_session_cookies(context)
         finally:
             context.close()
 
-    all_assignments = moodle_assignments + ww_assignments
+    all_assignments = moodle_assignments + ww_assignments + gs_assignments
     all_assignments.sort(
         key=lambda x: (
             x.get("due_timestamp") is None,
@@ -1409,9 +1631,11 @@ def main() -> int:
         "user": email,
         "courses_scanned": len(courses),
         "webwork_links_found": len(ww_links),
+        "gradescope_links_found": len(gs_links),
         "total_assignments": len(all_assignments),
         "moodle_count": len(moodle_assignments),
         "webwork_count": len(ww_assignments),
+        "gradescope_count": len(gs_assignments),
         "assignments": all_assignments,
     }
 

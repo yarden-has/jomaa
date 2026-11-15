@@ -242,6 +242,7 @@ export async function executeMoodleSync({
             courses: Array.isArray(cachedCourses) ? cachedCourses : [],
             assignments: filterExcludedTasks(icsAssignments),
             webworkLinks: [],
+            gradescopeLinks: [],
             cookies: cookieJar,
             moodleCalProp: activeCalProp,
             authExpired: true
@@ -338,9 +339,11 @@ export async function executeMoodleSync({
     }
   }
 
-  // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK links, and extra assignments
+  // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK/Gradescope links, and extra assignments
   const webworkLinks = [];
+  const gradescopeLinks = [];
   const seenWwUrls = new Set();
+  const seenGsUrls = new Set();
   const extraAssignmentsToVerify = [];
   const batchSize = 3;
 
@@ -387,6 +390,13 @@ export async function executeMoodleSync({
         if (!seenWwUrls.has(link.url)) {
           seenWwUrls.add(link.url);
           webworkLinks.push(link);
+        }
+      }
+
+      for (const link of (parsed.gradescopeLinks || [])) {
+        if (!seenGsUrls.has(link.url)) {
+          seenGsUrls.add(link.url);
+          gradescopeLinks.push(link);
         }
       }
 
@@ -441,6 +451,7 @@ export async function executeMoodleSync({
     courses,
     assignments: filterExcludedTasks(moodleAssignments),
     webworkLinks,
+    gradescopeLinks,
     cookies: cookieJar,
     moodleCalProp: activeCalProp
   };
