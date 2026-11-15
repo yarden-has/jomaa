@@ -55,6 +55,10 @@
   --source-ww-text: #0369A1;
   --source-ww-border: #BAE6FD;
 
+  --source-gs-bg: #F0FDFA;
+  --source-gs-text: #0F766E;
+  --source-gs-border: #99F6E4;
+
   --chip-count-bg: rgba(15, 23, 42, 0.08);
   --chip-active-count-bg: rgba(255, 255, 255, 0.22);
 
@@ -114,6 +118,10 @@ html[data-theme="dark"] {
   --source-ww-bg: rgba(3, 105, 161, 0.2);
   --source-ww-text: #7DD3FC;
   --source-ww-border: rgba(14, 165, 233, 0.35);
+
+  --source-gs-bg: rgba(15, 118, 110, 0.22);
+  --source-gs-text: #5EEAD4;
+  --source-gs-border: rgba(20, 184, 166, 0.38);
 
   --chip-count-bg: rgba(248, 250, 252, 0.12);
   --chip-active-count-bg: rgba(15, 23, 42, 0.25);
@@ -769,6 +777,12 @@ input:focus-visible {
   background: var(--source-ww-bg);
   color: var(--source-ww-text);
   border-color: var(--source-ww-border);
+}
+
+.badge-source-gs {
+  background: var(--source-gs-bg);
+  color: var(--source-gs-text);
+  border-color: var(--source-gs-border);
 }
 
 .badge-open {

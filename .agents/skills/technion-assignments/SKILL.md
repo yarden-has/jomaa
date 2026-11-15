@@ -2,14 +2,15 @@
 name: technion-assignments
 description: >-
   Fetches upcoming assignments, quizzes, and due dates from Technion Moodle
-  (moodle26.technion.ac.il) and Technion WeBWorK (webwork.technion.ac.il/webwork2).
+  (moodle26.technion.ac.il), Technion WeBWorK (webwork.technion.ac.il/webwork2),
+  and Gradescope (gradescope.com via Moodle LTI).
   Use this skill whenever the user asks about their upcoming assignments, homework,
-  deadlines, due dates, Moodle tasks, or WeBWorK problem sets.
+  deadlines, due dates, Moodle tasks, WeBWorK problem sets, or Gradescope tasks.
 ---
 
-# Technion Moodle & WeBWorK Assignments Skill
+# Technion Moodle, WeBWorK & Gradescope Assignments Skill
 
-This skill retrieves all upcoming assignments, quizzes, and homework sets from both **Technion Moodle** (`https://moodle26.technion.ac.il`) and **Technion WeBWorK** (`https://webwork.technion.ac.il/webwork2`), using Technion Microsoft SSO authentication.
+This skill retrieves all upcoming assignments, quizzes, and homework sets from **Technion Moodle** (`https://moodle26.technion.ac.il`), **Technion WeBWorK** (`https://webwork.technion.ac.il/webwork2`), and **Gradescope** (`https://www.gradescope.com`, accessed via Moodle LTI/direct links), using Technion Microsoft SSO authentication. Sandbox tasks on Gradescope are automatically hidden.
 
 ## Safety & Anti-Lockout Rules (CRITICAL)
 
@@ -33,7 +34,7 @@ To protect the user's Technion Microsoft Entra ID account from rate-limiting, MF
    *(Optional)* You can also specify `WEBWORK_COURSES=01040064_2627a,...` in `.env` as a comma-separated list to include specific WeBWorK course IDs in addition to automatic discovery from Moodle courses.
 
 2. **Persistent Browser Profile (`.auth/browser_profile`)**:
-   The scraper uses a persistent Edge profile in `.auth/browser_profile`, preserving cookies, IndexedDB tokens, and Microsoft MFA device trust tokens across runs, as well as caching discovered WeBWorK course links in `.auth/webwork_courses_cache.json`.
+   The scraper uses a persistent Edge profile in `.auth/browser_profile`, preserving cookies, IndexedDB tokens, and Microsoft MFA device trust tokens across runs, as well as caching discovered WeBWorK & Gradescope course links in `.auth/webwork_courses_cache.json`.
 
 ---
 

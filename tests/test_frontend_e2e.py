@@ -66,7 +66,67 @@ def test_frontend_desktop_and_mobile():
                 "type": "lti",
             }
         ],
+        "gradescopeLinks": [
+            {
+                "course_id": 615,
+                "course_key": "01040064",
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "url": "https://moodle26.technion.ac.il/mod/lti/view.php?id=88123",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+                "type": "lti",
+            }
+        ],
         "cookies": [{"name": "MoodleSession", "value": "valid123", "domain": "moodle26.technion.ac.il", "path": "/"}],
+    }
+
+    mock_gs_payload = {
+        "assignments": [
+            {
+                "id": "gradescope:777111:1001",
+                "source": "Gradescope",
+                "course_key": "01040064",
+                "moodle_course_id": 615,
+                "webwork_course_id": None,
+                "gradescope_course_id": "777111",
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "title": "GS-HW1",
+                "module": "gradescope_assignment",
+                "open_state": "open",
+                "start_timestamp": 1793664000,
+                "start_iso": "2026-11-03T00:00:00+02:00",
+                "due_timestamp": 1795000000,
+                "due_iso": "2026-11-18T11:06:40+02:00",
+                "completed": False,
+                "overdue": False,
+                "progress_text": "פתוח להגשה",
+                "raw_status": "No Submission",
+                "url": "https://www.gradescope.com/courses/777111/assignments/1001",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+            },
+            {
+                "id": "gradescope:777111:1003",
+                "source": "Gradescope",
+                "course_key": "01040064",
+                "moodle_course_id": 615,
+                "webwork_course_id": None,
+                "gradescope_course_id": "777111",
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "title": "Sandbox",
+                "module": "gradescope_assignment",
+                "open_state": "open",
+                "start_timestamp": 1793664000,
+                "start_iso": "2026-11-03T00:00:00+02:00",
+                "due_timestamp": 1796000000,
+                "due_iso": "2026-11-30T00:00:00+02:00",
+                "completed": False,
+                "overdue": False,
+                "progress_text": "פתוח להגשה",
+                "raw_status": "No Submission",
+                "url": "https://www.gradescope.com/courses/777111/assignments/1003",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+            },
+        ],
+        "cookies": mock_moodle_payload["cookies"],
     }
 
     mock_ww_payload = {
@@ -179,6 +239,8 @@ def test_frontend_desktop_and_mobile():
                 route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_moodle_payload))
             elif "/api/webwork" in url:
                 route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_ww_payload))
+            elif "/api/gradescope" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_gs_payload))
             elif "/api/auth" in url:
                 if route.request.method == "GET":
                     auth_poll_calls["count"] += 1
@@ -206,14 +268,15 @@ def test_frontend_desktop_and_mobile():
         page.route("**/*", handle_route)
         page.goto("http://localhost:3000/index.html", wait_until="domcontentloaded")
 
-        # Click "סנכרן עכשיו" and verify Moodle + WeBWorK sync populates 2 expanded course cards
+        # Click "סנכרן עכשיו" and verify Moodle + WeBWorK + Gradescope sync populates 2 expanded course cards
+        # (with GS-HW1 visible under Algebra and Sandbox hidden)
         page.locator("#syncNowBtn").click()
         page.wait_for_selector(".course-card", timeout=5000)
 
         course_cards = page.locator(".course-card")
-        # Verify DEFAULT filter ('open_incomplete' / פתוחות) ONLY displays open tasks without a submission (תרגיל פתוח 1),
-        # hiding tasks with a submission (HW00, HW01, גיליון 1) and tasks not open yet (HW2, HW10)
-        assert course_cards.count() == 1
+        # Verify DEFAULT filter ('open_incomplete' / פתוחות) ONLY displays open tasks without a submission (תרגיל פתוח 1, GS-HW1),
+        # hiding tasks with a submission (HW00, HW01, גיליון 1), tasks not open yet (HW2, HW10), and Sandbox
+        assert course_cards.count() == 2
         assert course_cards.nth(0).get_attribute("data-expanded") == "true"
         calc_rows = course_cards.nth(0).locator(".task-table tbody tr")
         assert calc_rows.count() == 1
@@ -223,6 +286,10 @@ def test_frontend_desktop_and_mobile():
         assert "HW00" not in default_calc_text
         assert "HW2" not in default_calc_text
         assert "HW10" not in default_calc_text
+        default_alg_text = course_cards.nth(1).inner_text()
+        assert "GS-HW1" in default_alg_text
+        assert "Gradescope" in default_alg_text
+        assert "Sandbox" not in default_alg_text
 
         # Verify 'completed' chip displays submitted tasks (including active ones with future due dates like HW01 and גיליון 1)
         page.locator('.chip[data-chip="completed"]').click()

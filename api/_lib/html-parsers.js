@@ -201,12 +201,54 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
   const courseKey = extractCourseKey(cname || cid);
 
   const webworkLinks = [];
+  const gradescopeLinks = [];
+  const ltiCandidates = [];
   const extraAssignments = [];
   const activityDatesByCmid = {};
   const seenWwUrls = new Set();
-  const wwKeywords = ["webwork", "וובוורק", "ווב-וורק"];
+  const seenGsUrls = new Set();
+  const seenLtiCandidateUrls = new Set();
+  const toolSpecs = [
+    {
+      links: webworkLinks,
+      seen: seenWwUrls,
+      domain: "webwork.technion.ac.il",
+      keywords: ["webwork", "וובוורק", "ווב-וורק"],
+      defaultLabel: "WeBWorK"
+    },
+    {
+      links: gradescopeLinks,
+      seen: seenGsUrls,
+      domain: "gradescope.com",
+      keywords: ["gradescope", "גריידסקופ", "גרייד-סקופ"],
+      defaultLabel: "Gradescope"
+    }
+  ];
 
-  // 1. Direct webwork.technion.ac.il links OR /mod/(lti|url)/view.php links mentioning WeBWorK anywhere on page
+  const recordToolLink = (spec, href, label, isLti, isUrlMod, isDirect) => {
+    if (!href || spec.seen.has(href)) return false;
+    spec.seen.add(href);
+    let launchUrl = href;
+    let type = "direct";
+    if (!isDirect) {
+      const mId = href.match(/[?&]id=(\d+)/);
+      const cmid = mId ? mId[1] : null;
+      launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
+      type = isLti ? "lti" : "url_mod";
+    }
+    spec.links.push({
+      course_id: cid,
+      course_key: courseKey,
+      course_name: cname,
+      link_text: label || spec.defaultLabel,
+      url: href,
+      launch_url: launchUrl,
+      type
+    });
+    return true;
+  };
+
+  // 1. Direct external tool links OR /mod/(lti|url)/view.php links mentioning WeBWorK/Gradescope anywhere on page
   const anchorRe = /<a\b[^>]*href=(?:"([^"]+)"|'([^']+)')[^>]*>([\s\S]*?)<\/a>/gi;
   let aMatch;
   while ((aMatch = anchorRe.exec(rawHtml)) !== null) {
@@ -214,38 +256,25 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     const text = stripHtmlTags(aMatch[3] || "");
     if (!href) continue;
 
-    if (href.toLowerCase().includes("webwork.technion.ac.il") && !seenWwUrls.has(href)) {
-      seenWwUrls.add(href);
-      webworkLinks.push({
-        course_id: cid,
-        course_key: courseKey,
-        course_name: cname,
-        link_text: text || "WeBWorK",
-        url: href,
-        launch_url: href,
-        type: "direct"
-      });
-      continue;
+    const lowHref = href.toLowerCase();
+    let handledDirect = false;
+    for (const spec of toolSpecs) {
+      if (lowHref.includes(spec.domain)) {
+        recordToolLink(spec, href, text, false, false, true);
+        handledDirect = true;
+        break;
+      }
     }
+    if (handledDirect) continue;
 
     const isLti = href.includes("/mod/lti/view.php");
     const isUrlMod = href.includes("/mod/url/view.php");
-    if ((isLti || isUrlMod) && !seenWwUrls.has(href)) {
+    if (isLti || isUrlMod) {
       const lowText = `${text} ${href}`.toLowerCase();
-      if (wwKeywords.some(k => lowText.includes(k))) {
-        seenWwUrls.add(href);
-        const mId = href.match(/[?&]id=(\d+)/);
-        const cmid = mId ? mId[1] : null;
-        const launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
-        webworkLinks.push({
-          course_id: cid,
-          course_key: courseKey,
-          course_name: cname,
-          link_text: text || "WeBWorK",
-          url: href,
-          launch_url: launchUrl,
-          type: isLti ? "lti" : "url_mod"
-        });
+      for (const spec of toolSpecs) {
+        if (spec.keywords.some(k => lowText.includes(k))) {
+          recordToolLink(spec, href, text, isLti, isUrlMod, false);
+        }
       }
     }
   }
@@ -273,21 +302,28 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     const isLti = href.includes("/mod/lti/view.php");
     const isUrlMod = href.includes("/mod/url/view.php");
 
-    if ((isLti || isUrlMod) && wwKeywords.some(k => lowCombined.includes(k))) {
-      if (!seenWwUrls.has(href)) {
-        seenWwUrls.add(href);
+    if (isLti || isUrlMod) {
+      let matchedKnownTool = false;
+      for (const spec of toolSpecs) {
+        if (spec.keywords.some(k => lowCombined.includes(k))) {
+          recordToolLink(spec, href, actName, isLti, isUrlMod, false);
+          matchedKnownTool = true;
+        }
+      }
+      if (isLti && !matchedKnownTool && !seenWwUrls.has(href) && !seenGsUrls.has(href) && !seenLtiCandidateUrls.has(href)) {
         const mId = href.match(/[?&]id=(\d+)/);
-        const cmid = mId ? mId[1] : null;
-        const launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
-        webworkLinks.push({
-          course_id: cid,
-          course_key: courseKey,
-          course_name: cname,
-          link_text: actName || "WeBWorK",
-          url: href,
-          launch_url: launchUrl,
-          type: isLti ? "lti" : "url_mod"
-        });
+        if (mId) {
+          seenLtiCandidateUrls.add(href);
+          ltiCandidates.push({
+            course_id: cid,
+            course_key: courseKey,
+            course_name: cname,
+            link_text: actName || "External tool",
+            url: href,
+            launch_url: `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${mId[1]}`,
+            type: "lti"
+          });
+        }
       }
     }
 
@@ -331,7 +367,7 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     }
   }
 
-  return { webworkLinks, extraAssignments, activityDatesByCmid };
+  return { webworkLinks, gradescopeLinks, ltiCandidates, extraAssignments, activityDatesByCmid };
 }
 
 export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() / 1000)) {
@@ -403,7 +439,7 @@ export function parseLtiLaunchForm(html) {
   return { actionUrl, fields };
 }
 
-function resolveRelativeUrl(baseUrl, relativeHref) {
+export function resolveRelativeUrl(baseUrl, relativeHref) {
   if (!relativeHref) return baseUrl;
   try {
     return new URL(relativeHref, baseUrl).toString();
@@ -561,4 +597,154 @@ export function mergeWebworkGrades(sets, gradesBySet = {}) {
       progress_text: progressText
     };
   });
+}
+
+function parseIsoTimestamp(isoStr) {
+  if (!isoStr) return null;
+  const ms = Date.parse(isoStr);
+  if (!Number.isFinite(ms)) return null;
+  return Math.floor(ms / 1000);
+}
+
+/**
+ * Parses a Gradescope student course page (/courses/{id}) into normalized assignment tasks.
+ * Mirrors gradescopeapi's student assignment table parsing:
+ * - Rows: tr[role="row"] inside <tbody> (excluding header & .dropzonePreview--fileNameHeader)
+ * - Col 0: title + assignment link (<a href>, button[data-assignment-id], or plain text)
+ * - Col 1: grade ("x / y") or submission status ("Submitted", "No Submission", etc.)
+ * - Col 2: <time class="submissionTimeChart--releaseDate" datetime="..."> and
+ *          <time class="submissionTimeChart--dueDate" datetime="...">
+ */
+export function parseGradescopeCoursePage(
+  html,
+  pageUrl,
+  courseMeta = {},
+  nowTs = Math.floor(Date.now() / 1000)
+) {
+  const rawHtml = String(html ?? "");
+  const courseKey = courseMeta.course_key || extractCourseKey(courseMeta.course_name || courseMeta.course_id);
+  const courseMatch = String(pageUrl || "").match(/\/courses\/(\d+)/);
+  const gsCourseId = courseMatch ? courseMatch[1] : null;
+  const baseCourseUrl = gsCourseId
+    ? resolveRelativeUrl(pageUrl, `/courses/${gsCourseId}`)
+    : pageUrl;
+
+  const tbodyMatch = rawHtml.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i);
+  const scanArea = tbodyMatch ? tbodyMatch[1] : rawHtml;
+
+  const results = [];
+  const rowRe = /<tr\b([^>]*)>([\s\S]*?)<\/tr>/gi;
+  let rMatch;
+  while ((rMatch = rowRe.exec(scanArea)) !== null) {
+    const trAttrs = rMatch[1] || "";
+    const trInner = rMatch[2] || "";
+    if (!/role=["']row["']/i.test(trAttrs)) continue;
+    if (/dropzonePreview--fileNameHeader/i.test(trInner)) continue;
+
+    // Extract cells: col 0 can be <th> or <td>, remaining cols are <td>
+    const cells = [];
+    const cellRe = /<(?:th|td)\b[^>]*>([\s\S]*?)<\/(?:th|td)>/gi;
+    let cMatch;
+    while ((cMatch = cellRe.exec(trInner)) !== null) {
+      cells.push(cMatch[1]);
+    }
+    if (cells.length < 2) continue;
+
+    const col0 = cells[0];
+    const col1 = cells[1];
+    const col2 = cells[2] || "";
+
+    const title = stripHtmlTags(col0);
+    if (!title) continue;
+
+    // Resolve assignment ID / URL from <a>, <button data-assignment-id="...">, or course root fallback
+    let assignId = null;
+    let assignUrl = baseCourseUrl;
+    const hrefMatch = col0.match(/<a\b[^>]*href=(?:"([^"]+)"|'([^']+)')[^>]*>/i);
+    const btnIdMatch = col0.match(/data-assignment-id=["'](\d+)["']/i);
+    if (hrefMatch) {
+      const rawHref = decodeHtmlEntities(hrefMatch[1] || hrefMatch[2] || "");
+      assignUrl = resolveRelativeUrl(pageUrl, rawHref);
+      const idFromHref = rawHref.match(/\/assignments\/(\d+)/);
+      if (idFromHref) assignId = idFromHref[1];
+    } else if (btnIdMatch) {
+      assignId = btnIdMatch[1];
+      if (gsCourseId) {
+        assignUrl = resolveRelativeUrl(pageUrl, `/courses/${gsCourseId}/assignments/${assignId}`);
+      }
+    }
+
+    // Parse release date and due date(s) from <time datetime="...">
+    const relMatch = col2.match(/<time\b[^>]*class=["'][^"']*submissionTimeChart--releaseDate[^"']*["'][^>]*datetime=["']([^"']+)["']/i)
+      || col2.match(/<time\b[^>]*datetime=["']([^"']+)["'][^>]*class=["'][^"']*submissionTimeChart--releaseDate[^"']*["']/i);
+    const startTs = relMatch ? parseIsoTimestamp(relMatch[1]) : null;
+    const startIso = startTs ? new Date(startTs * 1000).toISOString() : null;
+
+    const dueMatches = [];
+    const dueRe = /<time\b[^>]*class=["'][^"']*submissionTimeChart--dueDate[^"']*["'][^>]*datetime=["']([^"']+)["']|<time\b[^>]*datetime=["']([^"']+)["'][^>]*class=["'][^"']*submissionTimeChart--dueDate[^"']*["']/gi;
+    let dMatch;
+    while ((dMatch = dueRe.exec(col2)) !== null) {
+      dueMatches.push(dMatch[1] || dMatch[2]);
+    }
+    const dueTs = dueMatches.length > 0 ? parseIsoTimestamp(dueMatches[0]) : null;
+    const dueIso = dueTs ? new Date(dueTs * 1000).toISOString() : null;
+
+    // Parse status / grade from col1
+    const rawStatus = stripHtmlTags(col1);
+    const gradeMatch = rawStatus.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)/);
+    let completed = false;
+    let progressText = "טרם הוגש";
+
+    if (gradeMatch) {
+      completed = true;
+      progressText = `הושלם — ${gradeMatch[1]} / ${gradeMatch[2]}`;
+    } else if (/submitted|graded|complete/i.test(rawStatus) && !/no\s+submission|unsubmitted|not\s+submitted/i.test(rawStatus)) {
+      completed = true;
+      progressText = "הוגש";
+    } else if (/no\s+submission|unsubmitted|not\s+submitted/i.test(rawStatus)) {
+      completed = false;
+      progressText = "טרם הוגש";
+    } else if (rawStatus) {
+      progressText = rawStatus;
+    }
+
+    let openState = "open";
+    if (startTs && nowTs < startTs) {
+      openState = "not_open";
+      if (!completed) progressText = "טרם נפתח";
+    } else if (dueTs && nowTs > dueTs) {
+      openState = "closed";
+    }
+    const overdue = Boolean(dueTs && nowTs > dueTs && !completed);
+
+    const stableId = assignId
+      ? `gs:${gsCourseId || courseKey || "course"}:${assignId}`
+      : `gs:${gsCourseId || courseKey || "course"}:${title}`;
+
+    results.push({
+      id: stableId,
+      cmid: null,
+      source: "Gradescope",
+      course_key: courseKey,
+      moodle_course_id: courseMeta.course_id ?? null,
+      webwork_course_id: null,
+      gradescope_course_id: gsCourseId,
+      course_name: courseMeta.course_name || "",
+      title,
+      module: "gradescope",
+      open_state: openState,
+      start_timestamp: startTs,
+      start_iso: startIso,
+      due_timestamp: dueTs,
+      due_iso: dueIso,
+      completed,
+      overdue,
+      progress_text: progressText,
+      raw_status: rawStatus || null,
+      url: assignUrl,
+      launch_url: courseMeta.launch_url || baseCourseUrl
+    });
+  }
+
+  return results;
 }

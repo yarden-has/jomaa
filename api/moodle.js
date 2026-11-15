@@ -242,6 +242,7 @@ export async function executeMoodleSync({
             courses: Array.isArray(cachedCourses) ? cachedCourses : [],
             assignments: filterExcludedTasks(icsAssignments),
             webworkLinks: [],
+            gradescopeLinks: [],
             cookies: cookieJar,
             moodleCalProp: activeCalProp,
             authExpired: true
@@ -338,9 +339,12 @@ export async function executeMoodleSync({
     }
   }
 
-  // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK links, and extra assignments
+  // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK/Gradescope links, and extra assignments
   const webworkLinks = [];
+  const gradescopeLinks = [];
+  const ltiCandidatesByCourse = new Map();
   const seenWwUrls = new Set();
+  const seenGsUrls = new Set();
   const extraAssignmentsToVerify = [];
   const batchSize = 3;
 
@@ -390,6 +394,19 @@ export async function executeMoodleSync({
         }
       }
 
+      for (const link of (parsed.gradescopeLinks || [])) {
+        if (!seenGsUrls.has(link.url)) {
+          seenGsUrls.add(link.url);
+          gradescopeLinks.push(link);
+        }
+      }
+
+      for (const cand of (parsed.ltiCandidates || [])) {
+        const key = String(cand.course_id || cand.course_key || "");
+        if (!ltiCandidatesByCourse.has(key)) ltiCandidatesByCourse.set(key, []);
+        ltiCandidatesByCourse.get(key).push(cand);
+      }
+
       for (const extra of parsed.extraAssignments) {
         if (shouldExcludeTask(extra)) continue;
         const mId = extra.url.match(/[?&]id=(\d+)/);
@@ -403,6 +420,36 @@ export async function executeMoodleSync({
         }
       }
     }
+  }
+
+  // 3b. Probe unmatched LTI activities (one per course until Gradescope is found) for courses without a direct Gradescope link
+  const coursesWithGs = new Set(gradescopeLinks.map(l => String(l.course_id || l.course_key || "")));
+  const probeTasks = [];
+  for (const [cKey, candidates] of ltiCandidatesByCourse.entries()) {
+    if (coursesWithGs.has(cKey) || !candidates.length) continue;
+    probeTasks.push(async () => {
+      for (const cand of candidates) {
+        try {
+          const resp = await fetchImpl(cand.launch_url, {
+            method: "GET",
+            headers: { "Cookie": serializeCookieHeader(cookieJar, cand.launch_url) }
+          });
+          const lhtml = await resp.text();
+          if (/lti\.int\.turnitin\.com\/launch\/gs|gradescope\.com/i.test(lhtml)) {
+            if (!seenGsUrls.has(cand.url)) {
+              seenGsUrls.add(cand.url);
+              gradescopeLinks.push(cand);
+            }
+            break;
+          }
+        } catch {
+          // ignore LTI probe failure
+        }
+      }
+    });
+  }
+  if (probeTasks.length > 0) {
+    await Promise.all(probeTasks.map(fn => fn()));
   }
 
   // 4. Check submission status (and any page-level due dates) on extra course-page assignments in batches of 4
@@ -441,6 +488,7 @@ export async function executeMoodleSync({
     courses,
     assignments: filterExcludedTasks(moodleAssignments),
     webworkLinks,
+    gradescopeLinks,
     cookies: cookieJar,
     moodleCalProp: activeCalProp
   };
