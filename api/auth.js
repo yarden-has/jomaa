@@ -5,6 +5,11 @@ const ATTEMPT_TTL_MS = 60_000;
 const TWO_FA_TIMEOUT_MS = 40_000;
 const attemptStore = new Map();
 
+export const ACTIVE_EMAIL_INPUT_SELECTOR =
+  'input[name="loginfmt"]:not(.moveOffScreen):not([aria-hidden="true"]):not([tabindex="-1"])';
+export const ACTIVE_PASSWORD_INPUT_SELECTOR =
+  'input[name="passwd"]:not(.moveOffScreen):not([aria-hidden="true"]):not([tabindex="-1"])';
+
 export function storeAuthAttempt(attemptId, payload) {
   if (!attemptId) return;
   const existing = attemptStore.get(attemptId);
@@ -374,6 +379,7 @@ export default async function authHandler(req, res) {
           loginHintApplied = true;
           sendEvent({ type: "STATUS", message: "מזהה חשבון טכניוני..." });
           await page.goto(hintedUrl, { waitUntil: "domcontentloaded", timeout: 20000 });
+          await page.waitForTimeout(700);
           continue;
         }
       }
@@ -386,8 +392,8 @@ export default async function authHandler(req, res) {
           const errText = (await loc.first().innerText()).trim();
           if (errText) {
             const isEmptyPassPrompt = /please enter your password|enter your password|נא להזין את הסיסמה|הזן סיסמה/i.test(errText);
-            if (isEmptyPassPrompt && password && passwordAttempts < 2) {
-              // Microsoft's slide-in transition cleared the password input before submit; retry filling once
+            if (isEmptyPassPrompt && password && passwordAttempts < 3) {
+              // Microsoft's slide-in transition cleared the password input before submit; retry filling
               passwordSubmitted = false;
               emptyPasswordRetryTriggered = true;
               break;
@@ -401,7 +407,7 @@ export default async function authHandler(req, res) {
         }
       }
       if (emptyPasswordRetryTriggered) {
-        await page.waitForTimeout(400);
+        await page.waitForTimeout(450);
       }
 
       // Check MFA Error / Denied Banners
@@ -430,8 +436,8 @@ export default async function authHandler(req, res) {
         }
       }
 
-      // B. Email Input
-      const emailInput = page.locator('input[name="loginfmt"]');
+      // B. Email Input (ignore off-screen prefill elements)
+      const emailInput = page.locator(ACTIVE_EMAIL_INPUT_SELECTOR);
       if ((await emailInput.count()) > 0 && (await emailInput.first().isVisible()) && !emailSubmitted) {
         if (!email) {
           throw new Error("נדרשת כתובת אימייל של הטכניון להתחברות.");
@@ -445,8 +451,8 @@ export default async function authHandler(req, res) {
         continue;
       }
 
-      // C. Password Input
-      const passwdInput = page.locator('input[name="passwd"]');
+      // C. Password Input (ignore Microsoft's .moveOffScreen / aria-hidden prefill input!)
+      const passwdInput = page.locator(ACTIVE_PASSWORD_INPUT_SELECTOR);
       if ((await passwdInput.count()) > 0 && (await passwdInput.first().isVisible()) && !passwordSubmitted) {
         if (!password) {
           throw new Error("נדרשת סיסמה להתחברות (פג תוקף החיבור השמור).");
@@ -455,22 +461,36 @@ export default async function authHandler(req, res) {
         passwordAttempts += 1;
         sendEvent({ type: "STATUS", message: "מאמת סיסמה..." });
         const targetPasswd = passwdInput.first();
-        // Wait briefly for Microsoft's slide-in animation & Knockout observable binding to settle
-        await page.waitForTimeout(loginHintApplied ? 200 : 450);
+        // Wait for Microsoft's slide-in animation & Knockout observable binding to settle
+        await page.waitForTimeout(450);
         if (typeof targetPasswd.click === "function") {
           await targetPasswd.click({ timeout: 2000 }).catch(() => {});
         }
-        await targetPasswd.fill(password);
-        await page.waitForTimeout(200);
+        if (passwordAttempts > 1 && typeof targetPasswd.pressSequentially === "function") {
+          await targetPasswd.fill("").catch(() => {});
+          await targetPasswd.pressSequentially(password, { delay: 15 });
+        } else {
+          await targetPasswd.fill(password);
+        }
+        await page.waitForTimeout(250);
         if (typeof targetPasswd.inputValue === "function") {
           const currentVal = await targetPasswd.inputValue().catch(() => password);
           if (currentVal !== password) {
             await targetPasswd.fill(password);
-            await page.waitForTimeout(150);
+            await page.waitForTimeout(200);
           }
         }
+        if (typeof targetPasswd.evaluate === "function") {
+          await targetPasswd
+            .evaluate((el, val) => {
+              if (el.value !== val) el.value = val;
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+              el.dispatchEvent(new Event("change", { bubbles: true }));
+            }, password)
+            .catch(() => {});
+        }
         await page.locator("#idSIButton9").first().click();
-        await page.waitForTimeout(1500);
+        await page.waitForTimeout(1800);
         continue;
       }
 

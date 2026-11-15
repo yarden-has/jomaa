@@ -595,6 +595,22 @@ def test_ios_auth_mitigations_and_deadline_grace():
             kmsiAccepted: false
         });
 
+        // Verify Microsoft's hidden .moveOffScreen prefill input is ignored by ACTIVE_PASSWORD_INPUT_SELECTOR
+        document.body.innerHTML = `
+          <input type="email" name="loginfmt" id="i0116" class="form-control ltr_override input ext-input text-box ext-text-box" />
+          <input name="passwd" type="password" id="i0118" class="moveOffScreen" tabindex="-1" aria-hidden="true" />
+        `;
+        const emailMatchOnEmailScreen = document.querySelectorAll(ACTIVE_EMAIL_INPUT_SELECTOR).length;
+        const passwdMatchOnEmailScreen = document.querySelectorAll(ACTIVE_PASSWORD_INPUT_SELECTOR).length;
+
+        // Now simulate transition to the real Password screen
+        document.body.innerHTML = `
+          <input type="email" name="loginfmt" id="i0116" class="moveOffScreen" tabindex="-1" aria-hidden="true" />
+          <input name="passwd" type="password" id="i0118" class="form-control input ext-input text-box ext-text-box" />
+        `;
+        const emailMatchOnPasswdScreen = document.querySelectorAll(ACTIVE_EMAIL_INPUT_SELECTOR).length;
+        const passwdMatchOnPasswdScreen = document.querySelectorAll(ACTIVE_PASSWORD_INPUT_SELECTOR).length;
+
         return {
             ctxOptsFromHeader,
             ctxOptsFromBody,
@@ -604,7 +620,11 @@ def test_ios_auth_mitigations_and_deadline_grace():
             chosenIdx,
             chosenFallbackIdx,
             extendedDeadline,
-            unapprovedDeadline
+            unapprovedDeadline,
+            emailMatchOnEmailScreen,
+            passwdMatchOnEmailScreen,
+            emailMatchOnPasswdScreen,
+            passwdMatchOnPasswdScreen
         };
         """,
     )
@@ -619,6 +639,10 @@ def test_ios_auth_mitigations_and_deadline_grace():
     assert res["chosenFallbackIdx"] == 2
     assert res["extendedDeadline"] == 9000
     assert res["unapprovedDeadline"] == 1000
+    assert res["emailMatchOnEmailScreen"] == 1
+    assert res["passwdMatchOnEmailScreen"] == 0
+    assert res["emailMatchOnPasswdScreen"] == 0
+    assert res["passwdMatchOnPasswdScreen"] == 1
 
 
 if __name__ == "__main__":
