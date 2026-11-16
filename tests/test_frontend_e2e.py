@@ -362,6 +362,22 @@ def test_frontend_desktop_and_mobile():
         # Close menu
         page.locator("#courseFilterBtn").click()
 
+        # Verify filter preferences persist across page reloads
+        page.locator("#dueFilter").select_option("7d")
+        page.locator("#courseFilterBtn").click()
+        page.locator('#courseFilterMenu input[data-course-opt="01040012"]').uncheck()
+        assert page.locator(".course-card").count() == 1
+        page.reload(wait_until="domcontentloaded")
+        assert page.locator(".course-card").count() == 1
+        assert page.locator(".course-card").first.get_attribute("data-course-key") == "01040064"
+        assert page.locator('.chip[data-chip="all"]').evaluate("el => el.classList.contains('active')") is True
+        assert page.locator("#dueFilter").input_value() == "7d"
+        # Reset filters for subsequent checks
+        page.locator("#dueFilter").select_option("all")
+        page.locator("#courseFilterBtn").click()
+        page.locator("#courseSelectAllBtn").click()
+        page.locator("#courseFilterBtn").click()
+
         # Verify Auth Modal requirements (no localStorage mention, no 6-digit OTP input, LTR password, loading box)
         page.locator("#openAuthModalBtn").click()
         modal_desc = page.locator("#authCredentialsView .modal-desc").inner_text()
