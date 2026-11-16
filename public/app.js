@@ -4,6 +4,7 @@ const STORAGE_KEYS = {
   GUARD: "technion_login_guard_v1",
   CREDS: "technion_local_creds_v1",
   CAL_PROP: "technion_moodle_cal_prop_v1",
+  FILTERS: "technion_filter_prefs_v1",
   THEME: "technion_theme_v1"
 };
 
@@ -20,6 +21,8 @@ let state = {
   customDueDate: "",
   courseSort: {}, // { [course_key]: { field: 'due'|'title'|'source'|'status'|'start', dir: 'asc'|'desc' } }
   courseExpanded: {}, // { [course_key]: boolean } — defaults to true
+  excludedCourses: new Set(),
+  selectNoneCourses: false,
   activeAttemptId: null,
   twoFaCountdownInterval: null
 };
@@ -606,6 +609,7 @@ async function runSync() {
     }
 
     state.assignments = [...moodleTasks];
+    applyCoursePrefsToSelection();
     renderDashboard();
 
     // Step 2: Fetch WeBWorK & Gradescope courses in parallel
@@ -664,6 +668,7 @@ async function runSync() {
     });
 
     updateHeaderStatus();
+    applyCoursePrefsToSelection();
     renderDashboard();
   } catch (err) {
     setErrorBanner(true, err?.message || "אירעה שגיאה בעת הסנכרון.");
@@ -1039,6 +1044,7 @@ function bindEvents() {
       state.activeStatusChip = chipBtn.getAttribute("data-chip") || "all";
       document.querySelectorAll(".status-chips-row .chip").forEach(b => b.classList.remove("active"));
       chipBtn.classList.add("active");
+      saveFilterPrefs();
       renderDashboard();
     });
   });
@@ -1064,11 +1070,17 @@ function bindEvents() {
 
   document.getElementById("courseSelectAllBtn").addEventListener("click", () => {
     state.selectedCourses = null;
+    state.excludedCourses = new Set();
+    state.selectNoneCourses = false;
+    saveFilterPrefs();
     renderDashboard();
   });
 
   document.getElementById("courseClearAllBtn").addEventListener("click", () => {
     state.selectedCourses = new Set();
+    state.excludedCourses = new Set();
+    state.selectNoneCourses = true;
+    saveFilterPrefs();
     renderDashboard();
   });
 
@@ -1084,14 +1096,20 @@ function bindEvents() {
 
     if (checkbox.checked) {
       state.selectedCourses.add(key);
+      state.excludedCourses.delete(key);
     } else {
       state.selectedCourses.delete(key);
+      state.excludedCourses.add(key);
     }
 
+    state.selectNoneCourses = state.selectedCourses.size === 0 && allGroups.length > 0;
     if (state.selectedCourses.size === allGroups.length && allGroups.length > 0) {
       state.selectedCourses = null;
+      state.excludedCourses = new Set();
+      state.selectNoneCourses = false;
     }
 
+    saveFilterPrefs();
     renderDashboard();
   });
 
@@ -1100,11 +1118,13 @@ function bindEvents() {
     state.dueFilter = ev.target.value;
     const customInput = document.getElementById("customDueDate");
     customInput.hidden = state.dueFilter !== "custom";
+    saveFilterPrefs();
     renderDashboard();
   });
 
   document.getElementById("customDueDate").addEventListener("change", (ev) => {
     state.customDueDate = ev.target.value;
+    saveFilterPrefs();
     renderDashboard();
   });
 
@@ -1114,6 +1134,7 @@ function bindEvents() {
     if (toggleBtn) {
       const key = toggleBtn.getAttribute("data-toggle-course");
       state.courseExpanded[key] = !(state.courseExpanded[key] !== false);
+      saveFilterPrefs();
       renderDashboard();
       return;
     }
@@ -1130,6 +1151,7 @@ function bindEvents() {
         curr.dir = "asc";
       }
       state.courseSort[key] = curr;
+      saveFilterPrefs();
       renderDashboard();
       return;
     }
@@ -1140,6 +1162,7 @@ function bindEvents() {
       const curr = state.courseSort[key] || { field: "due", dir: "asc" };
       curr.dir = curr.dir === "asc" ? "desc" : "asc";
       state.courseSort[key] = curr;
+      saveFilterPrefs();
       renderDashboard();
     }
   });
@@ -1151,6 +1174,7 @@ function bindEvents() {
       const curr = state.courseSort[key] || { field: "due", dir: "asc" };
       curr.field = sortSelect.value;
       state.courseSort[key] = curr;
+      saveFilterPrefs();
       renderDashboard();
     }
   });
@@ -1163,8 +1187,75 @@ function bindEvents() {
   });
 }
 
+function saveFilterPrefs() {
+  saveJson(STORAGE_KEYS.FILTERS, {
+    activeStatusChip: state.activeStatusChip,
+    dueFilter: state.dueFilter,
+    customDueDate: state.customDueDate,
+    excludedCourses: Array.from(state.excludedCourses || []),
+    selectNoneCourses: Boolean(state.selectNoneCourses),
+    courseSort: state.courseSort || {},
+    courseExpanded: state.courseExpanded || {}
+  });
+}
+
+function applyCoursePrefsToSelection() {
+  if (state.selectNoneCourses) {
+    state.selectedCourses = new Set();
+    return;
+  }
+  if (!state.excludedCourses || state.excludedCourses.size === 0) {
+    return;
+  }
+  const allKeys = buildCourseGroups().map(g => g.course_key);
+  if (allKeys.length === 0) return;
+  const kept = allKeys.filter(k => !state.excludedCourses.has(k));
+  if (kept.length === allKeys.length) {
+    state.selectedCourses = null;
+  } else {
+    state.selectedCourses = new Set(kept);
+  }
+}
+
+function restoreFilterPrefs() {
+  const prefs = loadJson(STORAGE_KEYS.FILTERS, null);
+  if (!prefs || typeof prefs !== "object") return;
+
+  if (typeof prefs.activeStatusChip === "string") {
+    state.activeStatusChip = prefs.activeStatusChip;
+  }
+  if (typeof prefs.dueFilter === "string") {
+    state.dueFilter = prefs.dueFilter;
+  }
+  if (typeof prefs.customDueDate === "string") {
+    state.customDueDate = prefs.customDueDate;
+  }
+  if (Array.isArray(prefs.excludedCourses)) {
+    state.excludedCourses = new Set(prefs.excludedCourses.map(String));
+  }
+  state.selectNoneCourses = Boolean(prefs.selectNoneCourses);
+  if (prefs.courseSort && typeof prefs.courseSort === "object") {
+    state.courseSort = prefs.courseSort;
+  }
+  if (prefs.courseExpanded && typeof prefs.courseExpanded === "object") {
+    state.courseExpanded = prefs.courseExpanded;
+  }
+
+  document.querySelectorAll(".status-chips-row .chip").forEach((b) => {
+    b.classList.toggle("active", b.getAttribute("data-chip") === state.activeStatusChip);
+  });
+  const dueEl = document.getElementById("dueFilter");
+  if (dueEl) dueEl.value = state.dueFilter;
+  const customEl = document.getElementById("customDueDate");
+  if (customEl) {
+    customEl.value = state.customDueDate;
+    customEl.hidden = state.dueFilter !== "custom";
+  }
+}
+
 function initApp() {
   initTheme();
+  restoreFilterPrefs();
   bindEvents();
 
   const cached = loadJson(STORAGE_KEYS.CACHE, null);
@@ -1174,6 +1265,7 @@ function initApp() {
     state.fetchedAt = cached.fetchedAt || null;
     state.userEmail = cached.userEmail || "";
     updateHeaderStatus();
+    applyCoursePrefsToSelection();
     renderDashboard();
   }
 }
