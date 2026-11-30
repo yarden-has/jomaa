@@ -156,17 +156,28 @@ async function decryptLocalCreds(stored) {
 
 // --- Theme Management ---
 
+function applyThemeVisuals(theme) {
+  document.documentElement.setAttribute("data-theme", theme);
+  const labelEl = document.getElementById("themeToggleLabel");
+  if (labelEl) {
+    labelEl.textContent = theme === "dark" ? "בהיר" : "כהה";
+  }
+  const metaTheme = document.querySelector('meta[name="theme-color"]');
+  if (metaTheme) {
+    metaTheme.setAttribute("content", theme === "dark" ? "#0E1014" : "#161920");
+  }
+}
+
 function initTheme() {
   const saved = localStorage.getItem(STORAGE_KEYS.THEME);
-  const prefersDark = globalThis.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
-  const theme = saved || (prefersDark ? "dark" : "light");
-  document.documentElement.setAttribute("data-theme", theme);
+  const theme = saved === "light" || saved === "dark" ? saved : "dark";
+  applyThemeVisuals(theme);
 }
 
 function toggleTheme() {
   const curr = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
   const next = curr === "dark" ? "light" : "dark";
-  document.documentElement.setAttribute("data-theme", next);
+  applyThemeVisuals(next);
   try {
     localStorage.setItem(STORAGE_KEYS.THEME, next);
   } catch {
@@ -212,28 +223,52 @@ function getStatusRank(task) {
   return 1;
 }
 
-function getStatusBadgeClass(task, nowSec) {
-  if (task.completed) return "badge badge-done";
-  if (task.open_state === "not_open") return "badge badge-future";
-  if (task.overdue || isDueWithinHours(task, 72, nowSec)) return "badge badge-urgent";
-  return "badge badge-open";
+function getTaskVisualState(task, nowSec) {
+  if (task.completed) return "done";
+  if (task.open_state === "not_open") return "future";
+  if (task.overdue) return "overdue";
+  if (isDueWithinHours(task, 72, nowSec)) return "urgent";
+  return "open";
 }
 
 function getSourceBadgeHtml(source) {
   if (source === "WeBWorK") {
-    return '<span class="badge badge-source-ww">WeBWorK</span>';
+    return '<span class="source-tag source-ww">WeBWorK</span>';
   }
   if (source === "Gradescope") {
-    return '<span class="badge badge-source-gs">Gradescope</span>';
+    return '<span class="source-tag source-gs">Gradescope</span>';
   }
-  return '<span class="badge badge-source-moodle">Moodle</span>';
+  return '<span class="source-tag source-moodle">Moodle</span>';
 }
 
-function formatDateCellHtml(displayStr) {
+function formatDateCellHtml(displayStr, visualState = "open") {
   if (displayStr === "—" || displayStr.includes("טרם")) {
-    return `<span style="color: var(--text-muted); font-size: 0.85rem;">${displayStr}</span>`;
+    return `<span class="due-empty">${displayStr}</span>`;
   }
-  return `<span class="mono-num">${displayStr}</span>`;
+  const stateClass = visualState === "overdue" ? " due-overdue" : (visualState === "urgent" ? " due-urgent" : "");
+  return `<span class="due-flap${stateClass} mono-num">${displayStr}</span>`;
+}
+
+function getSortSvg(dir, isActive = true) {
+  if (!isActive) {
+    return '<svg class="sort-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/></svg>';
+  }
+  if (dir === "desc") {
+    return '<svg class="sort-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+  }
+  return '<svg class="sort-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>';
+}
+
+function setCountWithFlap(id, value) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  const nextText = String(value);
+  if (el.textContent !== nextText) {
+    el.textContent = nextText;
+    el.classList.remove("flap-tick");
+    void el.offsetWidth;
+    el.classList.add("flap-tick");
+  }
 }
 
 // --- Sorting & Filtering ---
@@ -270,10 +305,18 @@ function updateSummaryCounts() {
   const notOpen = all.filter(t => t.open_state === "not_open").length;
   const completed = all.filter(t => t.completed).length;
 
-  document.getElementById("countAll").textContent = String(all.length);
-  document.getElementById("countOpen").textContent = String(openIncomplete);
-  document.getElementById("countNotOpen").textContent = String(notOpen);
-  document.getElementById("countCompleted").textContent = String(completed);
+  setCountWithFlap("countAll", all.length);
+  setCountWithFlap("countOpen", openIncomplete);
+  setCountWithFlap("countNotOpen", notOpen);
+  setCountWithFlap("countCompleted", completed);
+}
+
+function updateMobileFilterIndicator(totalCourses) {
+  const dot = document.getElementById("mobileFilterActiveDot");
+  if (!dot) return;
+  const hasCourseFilter = state.selectedCourses !== null && state.selectedCourses.size !== totalCourses;
+  const hasDueFilter = state.dueFilter !== "all";
+  dot.hidden = !(hasCourseFilter || hasDueFilter);
 }
 
 function populateCourseFilterOptions(courseGroups) {
@@ -345,6 +388,7 @@ function renderDashboard() {
   updateSummaryCounts();
   const courseGroups = buildCourseGroups();
   populateCourseFilterOptions(courseGroups);
+  updateMobileFilterIndicator(courseGroups.length);
 
   const nowSec = Math.floor(Date.now() / 1000);
   const customMaxSec = state.customDueDate
@@ -388,16 +432,30 @@ function renderDashboard() {
     }
 
     const sortState = state.courseSort[group.course_key];
-    const dirArrow = sortState.dir === "asc" ? "▲" : "▼";
+    const dirIconSvg = getSortSvg(sortState.dir, true);
     const sortedTasks = sortCourseTasks(filteredTasks, group.course_key);
 
+    const urgentCount = filteredTasks.filter(t => !t.completed && t.open_state === "open" && (t.overdue || isDueWithinHours(t, 72, nowSec))).length;
     const openCount = filteredTasks.filter(t => t.open_state === "open" && !t.completed).length;
     const doneCount = filteredTasks.filter(t => t.completed).length;
     const futureCount = filteredTasks.filter(t => t.open_state === "not_open").length;
 
+    const summaryParts = [];
+    if (urgentCount > 0) {
+      summaryParts.push(`<span class="summary-urgent">${urgentCount === 1 ? "דחופה אחת" : `${urgentCount} דחופות`}</span>`);
+    } else if (openCount > 0) {
+      summaryParts.push(`<span>${openCount === 1 ? "פתוחה אחת" : `${openCount} פתוחות`}</span>`);
+    }
+    if (doneCount > 0 && state.activeStatusChip !== "open_incomplete") {
+      summaryParts.push(`<span class="summary-done">${doneCount === 1 ? "הושלמה אחת" : `${doneCount} הושלמו`}</span>`);
+    }
+    if (futureCount > 0 && state.activeStatusChip !== "open_incomplete") {
+      summaryParts.push(`<span>${futureCount === 1 ? "עתידית אחת" : `${futureCount} עתידיות`}</span>`);
+    }
+
     const thButtonHtml = (fieldKey, label) => {
       const isActive = sortState.field === fieldKey;
-      const icon = isActive ? dirArrow : "↕";
+      const icon = getSortSvg(sortState.dir, isActive);
       return `
         <button type="button" class="th-sort-btn ${isActive ? "active" : ""}" data-sort-course="${group.course_key}" data-sort-field="${fieldKey}">
           <span>${label}</span>
@@ -408,6 +466,10 @@ function renderDashboard() {
 
     const rowsHtml = sortedTasks.map((t) => {
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
+      const visualState = getTaskVisualState(t, nowSec);
+      const rowStateClass = visualState !== "open" ? `row-${visualState}` : "";
+      const lampStateClass = `lamp-${visualState}`;
+      const statusStateClass = `status-${visualState}`;
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const safeTitle = escapeHtml(t.title);
       const safeUrl = escapeHtml(t.url);
@@ -417,73 +479,80 @@ function renderDashboard() {
         ? `<a href="${safeLaunchUrl}" target="_blank" rel="noopener" class="lti-helper-link" title="פתיחה ישירה דרך חיבור Moodle LTI">(כניסה דרך Moodle)</a>`
         : "";
       return `
-        <tr>
+        <tr class="${rowStateClass}">
           <td>
             <div class="task-title-cell">
-              <a href="${safeUrl}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
-              ${ltiLink}
+              <span class="row-lamp ${lampStateClass}" aria-hidden="true"></span>
+              <div class="task-link-wrap">
+                <a href="${safeUrl}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
+                ${ltiLink}
+              </div>
             </div>
           </td>
+          <td>${formatDateCellHtml(dueDisp, visualState)}</td>
           <td>${getSourceBadgeHtml(t.source)}</td>
-          <td>${formatDateCellHtml(dueDisp)}</td>
-          <td><span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span></td>
+          <td><span class="status-label ${statusStateClass}">${safeProgress}</span></td>
         </tr>
       `;
     }).join("");
 
     const mobileCardsHtml = sortedTasks.map((t) => {
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
+      const visualState = getTaskVisualState(t, nowSec);
+      const rowStateClass = visualState !== "open" ? `row-${visualState}` : "";
+      const lampStateClass = `lamp-${visualState}`;
+      const statusStateClass = `status-${visualState}`;
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const primaryHref = escapeHtml(t.launch_url || t.url);
       const safeTitle = escapeHtml(t.title);
       const safeProgress = escapeHtml(t.progress_text || "פתוח");
       return `
-        <div class="mobile-task-card">
+        <div class="mobile-task-card ${rowStateClass}">
           <div class="mobile-task-top">
-            <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
+            <div class="mobile-task-title-group">
+              <span class="row-lamp ${lampStateClass}" aria-hidden="true"></span>
+              <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
+            </div>
             ${getSourceBadgeHtml(t.source)}
           </div>
-          <div class="mobile-dates-grid">
-            <span class="mobile-date-label">תאריך סיום</span>
-            ${formatDateCellHtml(dueDisp)}
-          </div>
-          <div>
-            <span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span>
+          <div class="mobile-task-bottom">
+            ${formatDateCellHtml(dueDisp, visualState)}
+            <span class="status-label ${statusStateClass}">${safeProgress}</span>
           </div>
         </div>
       `;
     }).join("");
 
     const safeCourseKey = escapeHtml(group.course_key);
-    const safeCourseName = escapeHtml(group.course_name);
+    const cleanedCourseName = String(group.course_name || "")
+      .replace(new RegExp(`\\s*[-–—]\\s*${group.course_key.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`), "")
+      .trim() || group.course_name;
+    const safeCourseName = escapeHtml(cleanedCourseName);
     const section = document.createElement("section");
     section.className = "course-card";
     section.setAttribute("data-course-key", group.course_key);
     section.setAttribute("data-expanded", state.courseExpanded[group.course_key] ? "true" : "false");
     section.innerHTML = `
       <div class="course-header-bar">
-        <button type="button" class="course-toggle-btn" data-toggle-course="${safeCourseKey}">
-          <span class="course-chevron">▼</span>
+        <button type="button" class="course-toggle-btn" data-toggle-course="${safeCourseKey}" aria-expanded="${state.courseExpanded[group.course_key] ? "true" : "false"}">
+          <svg class="course-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9" />
+          </svg>
+          <span class="course-code-badge mono-num">${safeCourseKey}</span>
           <h2 class="course-name">${safeCourseName}</h2>
-          <span class="course-code-badge">${safeCourseKey}</span>
         </button>
 
         <div class="course-header-meta">
-          <div class="course-pills">
-            ${openCount ? `<span class="mini-pill badge-open">${openCount} פתוחות</span>` : ""}
-            ${doneCount ? `<span class="mini-pill badge-done">${doneCount} הושלמו</span>` : ""}
-            ${futureCount ? `<span class="mini-pill badge-future">${futureCount} טרם נפתחו</span>` : ""}
-          </div>
+          <div class="course-summary-inline">${summaryParts.join('<span class="meta-sep">·</span>')}</div>
 
           <div class="course-sort-group" aria-label="מיון מטלות בקורס">
-            <span class="course-sort-label">מיון:</span>
             <select class="course-sort-select" aria-label="שדה מיון" data-sort-select="${group.course_key}">
               <option value="due" ${sortState.field === "due" ? "selected" : ""}>תאריך סיום</option>
               <option value="title" ${sortState.field === "title" ? "selected" : ""}>שם מטלה</option>
               <option value="source" ${sortState.field === "source" ? "selected" : ""}>מקור</option>
               <option value="status" ${sortState.field === "status" ? "selected" : ""}>סטטוס השלמה</option>
             </select>
-            <button type="button" class="course-sort-dir-btn" title="הפוך כיוון מיון" data-sort-dir="${group.course_key}">${dirArrow}</button>
+            <button type="button" class="course-sort-dir-btn" title="הפוך כיוון מיון" aria-label="הפוך כיוון מיון" data-sort-dir="${group.course_key}">${dirIconSvg}</button>
           </div>
         </div>
       </div>
@@ -493,9 +562,9 @@ function renderDashboard() {
           <thead>
             <tr>
               <th style="width: 44%;">${thButtonHtml("title", "מטלה")}</th>
-              <th style="width: 14%;">${thButtonHtml("source", "מקור")}</th>
-              <th style="width: 20%;">${thButtonHtml("due", "תאריך סיום")}</th>
-              <th style="width: 22%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
+              <th style="width: 24%;">${thButtonHtml("due", "תאריך סיום")}</th>
+              <th style="width: 12%;">${thButtonHtml("source", "מקור")}</th>
+              <th style="width: 20%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -509,7 +578,8 @@ function renderDashboard() {
   if (renderedCount === 0) {
     container.innerHTML = `
       <div class="empty-state-card">
-        <p style="margin: 0; font-weight: 600;">לא נמצאו מטלות התואמות את הסינון הנוכחי.</p>
+        <p class="empty-state-title">לא נמצאו מטלות התואמות את הסינון הנוכחי.</p>
+        <p class="empty-state-sub">נסה להחליף סטטוס, לבחור קורסים נוספים או להרחיב את טווח התאריכים.</p>
       </div>
     `;
   }
@@ -669,7 +739,9 @@ async function runSync() {
 function updateHeaderStatus() {
   const userEl = document.getElementById("userStatusText");
   const syncEl = document.getElementById("lastSyncedText");
+  const dotEl = document.getElementById("headerStatusDot");
   userEl.textContent = state.userEmail ? `מחובר: ${state.userEmail}` : "חיבור פעיל";
+  if (dotEl) dotEl.classList.add("connected");
   if (state.fetchedAt) {
     const d = new Date(state.fetchedAt);
     const pad = (n) => String(n).padStart(2, "0");
@@ -1036,6 +1108,17 @@ function bindEvents() {
       renderDashboard();
     });
   });
+
+  // Mobile filter drawer toggle
+  const mobileFiltersToggleBtn = document.getElementById("mobileFiltersToggleBtn");
+  const compactSelectsRow = document.getElementById("compactSelectsRow");
+  if (mobileFiltersToggleBtn && compactSelectsRow) {
+    mobileFiltersToggleBtn.addEventListener("click", () => {
+      const isOpen = compactSelectsRow.getAttribute("data-mobile-open") === "true";
+      compactSelectsRow.setAttribute("data-mobile-open", String(!isOpen));
+      mobileFiltersToggleBtn.setAttribute("aria-expanded", String(!isOpen));
+    });
+  }
 
   // Multi-select Course filter dropdown
   const courseFilterBtn = document.getElementById("courseFilterBtn");
