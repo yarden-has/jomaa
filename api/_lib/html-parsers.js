@@ -116,8 +116,8 @@ export function parseMoodleIcsCalendar(
       .replace(/\\;/g, ";")
       .trim();
 
-    // Skip "opens" start-only events (same as Technion++ cal_moodle.ts)
-    if (/\bopens\)?$/i.test(rawSummary) || rawSummary.includes("נפתח ב")) {
+    // Skip "opens" start-only events (same as Technion++ cal_moodle.ts) and Zoom meetings
+    if (/\bopens\)?$/i.test(rawSummary) || rawSummary.includes("נפתח ב") || /\bzoom\b|זום/i.test(rawSummary)) {
       continue;
     }
 
@@ -172,9 +172,10 @@ export function parseMoodleIcsCalendar(
   return results;
 }
 
-function extractActivityDatesRegion(html) {
+function extractDataRegion(html, regionName) {
   const raw = String(html ?? "");
-  const openMatch = raw.match(/<div\b[^>]*\bdata-region=(?:"activity-dates"|'activity-dates')[^>]*>/i);
+  const openRe = new RegExp(`<div\\b[^>]*\\bdata-region=(?:"${regionName}"|'${regionName}')[^>]*>`, "i");
+  const openMatch = raw.match(openRe);
   if (!openMatch) return "";
   const startIdx = openMatch.index + openMatch[0].length;
   const tagRe = /<\/?div\b[^>]*>/gi;
@@ -192,6 +193,10 @@ function extractActivityDatesRegion(html) {
     }
   }
   return stripHtmlTags(raw.slice(startIdx));
+}
+
+function extractActivityDatesRegion(html) {
+  return extractDataRegion(html, "activity-dates");
 }
 
 export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floor(Date.now() / 1000)) {
@@ -373,10 +378,64 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
 export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() / 1000)) {
   const raw = String(html ?? "");
   const text = stripHtmlTags(raw);
-  const isSubmitted =
+
+  // 1. Moodle Assignment (mod_assign) graded & submitted signals
+  const assignGradeRowMatch = raw.match(
+    /<(?:th|td)[^>]*>\s*(?:מצב הציון|מצב מתן הציון|Grading status)\s*<\/(?:th|td)>\s*<td[^>]*>([\s\S]*?)<\/td>/i
+  );
+  const assignGradeRowText = assignGradeRowMatch ? stripHtmlTags(assignGradeRowMatch[1]) : "";
+  const isAssignGraded =
+    /\bsubmissiongraded\b/i.test(raw) ||
+    Boolean(
+      assignGradeRowText &&
+      !/לא ניתן ציון|טרם ניתן ציון|not\s+graded/i.test(assignGradeRowText) &&
+      /(?:הציון ניתן|ניתן ציון|\bgraded\b)/i.test(assignGradeRowText)
+    );
+
+  const isAssignSubmitted =
     raw.includes("submissionstatussubmitted") ||
     text.includes("הוגש למתן ציון") ||
-    text.includes("Submitted for grading") ||
+    text.includes("Submitted for grading");
+
+  // 2. Moodle Quiz (mod_quiz) exhausted attempts / finished attempt / graded signals
+  const isQuizAttemptsExhausted =
+    /no\s+more\s+attempts\s+are\s+allowed/i.test(text) ||
+    /לא\s+ניתן\s+לבצע\s+ניסיונות(?:\s+מענה)?\s+נוספים|אין\s+אפשרות\s+לניסיונות(?:\s+מענה)?\s+נוספים|לא\s+מותרים\s+ניסיונות(?:\s+מענה)?\s+נוספים|ניצלת\s+את\s+כל\s+ניסיונות/i.test(text);
+
+  const isQuizGraded =
+    /your\s+final\s+grade\s+for\s+this\s+quiz\s+is/i.test(text) ||
+    /הציון\s+הסופי\s+שלך\s+(?:בבוחן|לבוחן)\s+זה\s+הוא/i.test(text) ||
+    /(?:highest|final)\s+grade\s*:\s*\d/i.test(text) ||
+    /(?:הציון\s+הגבוה\s+ביותר|ציון\s+סופי)\s*:\s*\d/i.test(text);
+
+  let hasFinishedQuizAttempt = false;
+  const quizTableMatch = raw.match(/<table\b[^>]*quizattemptsummary[^>]*>([\s\S]*?)<\/table>/i);
+  if (quizTableMatch) {
+    const tableInner = quizTableMatch[1];
+    const tbodyMatch = tableInner.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i);
+    const bodyHtml = tbodyMatch ? tbodyMatch[1] : tableInner;
+    const bodyText = stripHtmlTags(bodyHtml);
+    if (/\bFinished\b|הושלם|הסתיים|הוגש/i.test(bodyText)) {
+      hasFinishedQuizAttempt = true;
+    }
+  }
+
+  // 3. Moodle 4.x Activity Completion badge (only for submission/grade, never plain "View")
+  const completionText = extractDataRegion(raw, "completion-info");
+  const isCompletionGraded =
+    Boolean(completionText) &&
+    /(?:Done|בוצע)\s*:\s*(?:Receive a (?:passing )?grade|קבלת ציון)/i.test(completionText);
+  const isCompletionSubmitted =
+    Boolean(completionText) &&
+    /(?:Done|בוצע)\s*:\s*(?:Make a submission|הגשה|הגשת מטלה)/i.test(completionText);
+
+  const isGraded = isAssignGraded || isQuizGraded || isCompletionGraded;
+  const isSubmitted =
+    isGraded ||
+    isAssignSubmitted ||
+    isQuizAttemptsExhausted ||
+    hasFinishedQuizAttempt ||
+    isCompletionSubmitted ||
     text.includes("100 %") ||
     text.includes("100%");
 
@@ -400,9 +459,16 @@ export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() 
     }
   }
 
+  let progressText = "פתוח להגשה";
+  if (isGraded) {
+    progressText = "הושלם (ניתן ציון)";
+  } else if (isSubmitted) {
+    progressText = "הושלם (הוגש)";
+  }
+
   return {
     completed: isSubmitted,
-    progress_text: isSubmitted ? "הושלם (הוגש)" : "פתוח להגשה",
+    progress_text: progressText,
     ...datesMeta
   };
 }

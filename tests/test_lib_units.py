@@ -884,6 +884,159 @@ def test_gradescope_parsing_and_sync():
     assert py_sets[0]["completed"] is True
 
 
+def test_moodle_quiz_locked_and_graded_status():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "moodle.js",
+        ],
+        """
+        const nowTs = 1794000000;
+
+        // 1. Physics 1140071 task 4: Quiz submitted 3/3 times (locked, grade < 100%)
+        const lockedQuizHtml = `
+          <div class="quizinfo">
+            <p>מספר ניסיונות המענה המותר: 3</p>
+          </div>
+          <table class="generaltable quizattemptsummary">
+            <thead><tr><th>ניסיון</th><th>מצב</th><th>ציון / 10.00</th></tr></thead>
+            <tbody>
+              <tr><td>1</td><td>הושלם<span class="statedetails">הוגש יום שני, 23 נובמבר 2026</span></td><td>7.00</td></tr>
+              <tr><td>2</td><td>הושלם<span class="statedetails">הוגש יום שלישי, 24 נובמבר 2026</span></td><td>8.00</td></tr>
+              <tr><td>3</td><td>הושלם<span class="statedetails">הוגש יום רביעי, 25 נובמבר 2026</span></td><td>8.50</td></tr>
+            </tbody>
+          </table>
+          <p>לא ניתן לבצע ניסיונות מענה נוספים</p>
+        `;
+        const lockedQuizStatus = parseMoodleSubmissionStatus(lockedQuizHtml, nowTs);
+
+        // 2. CS Intro 02340114/7 SEB simulation: Quiz already graded
+        const sebGradedQuizHtml = `
+          <div data-region="completion-info">
+            <span class="badge rounded-pill alert-success"><strong>בוצע:</strong> קבלת ציון</span>
+          </div>
+          <div id="feedback"><h3>הציון הסופי שלך בבוחן זה הוא 95.00/100.00.</h3></div>
+        `;
+        const sebGradedStatus = parseMoodleSubmissionStatus(sebGradedQuizHtml, nowTs);
+
+        // 3. Moodle Assignment graded (submissiongraded)
+        const assignGradedHtml = `
+          <table class="generaltable">
+            <tr><th>מצב הציון</th><td class="submissiongraded cell c1 lastcol">הציון ניתן</td></tr>
+          </table>
+        `;
+        const assignGradedStatus = parseMoodleSubmissionStatus(assignGradedHtml, nowTs);
+
+        // 4. Negative cases: in-progress quiz, ungraded assign, view-only completion
+        const inProgressQuizHtml = `
+          <table class="generaltable quizattemptsummary">
+            <tbody><tr><td>1</td><td>בתהליך</td><td></td></tr></tbody>
+          </table>
+        `;
+        const inProgressStatus = parseMoodleSubmissionStatus(inProgressQuizHtml, nowTs);
+
+        const ungradedAssignHtml = `
+          <div data-region="completion-info">
+            <span class="badge rounded-pill alert-success"><strong>בוצע:</strong> צפייה</span>
+            <span class="badge rounded-pill bg-secondary"><strong>לביצוע:</strong> קבלת ציון</span>
+          </div>
+          <table class="generaltable">
+            <tr><th>מצב הציון</th><td class="submissionnotgraded cell c1">לא ניתן ציון</td></tr>
+          </table>
+        `;
+        const ungradedAssignStatus = parseMoodleSubmissionStatus(ungradedAssignHtml, nowTs);
+
+        // 5. executeMoodleSync must verify timeline events (stripping &action=editsubmission) and mark locked/graded quizzes completed
+        const fetchedUrls = [];
+        const mockFetch = async (url) => {
+            const u = String(url);
+            fetchedUrls.push(u);
+            if (u.endsWith("/my/")) {
+                return {
+                    url: "https://moodle26.technion.ac.il/my/",
+                    headers: { getSetCookie: () => [] },
+                    text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk1"}};</script></body>'
+                };
+            }
+            if (u.endsWith("/calendar/export.php")) {
+                return { url: u, headers: { getSetCookie: () => [] }, text: async () => "" };
+            }
+            if (u.includes("core_calendar_get_action_events_by_timesort")) {
+                return {
+                    json: async () => ([{
+                        error: false,
+                        data: {
+                            events: [
+                                {
+                                    id: 501,
+                                    modulename: "quiz",
+                                    name: "תרגיל בית 4 מסתיים",
+                                    activityname: "תרגיל בית 4",
+                                    timesort: nowTs + 86400 * 5,
+                                    overdue: false,
+                                    course: { id: 678, fullname: "פיסיקה 1מ - חורף - 01140071" },
+                                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/quiz/view.php?id=11306" }
+                                },
+                                {
+                                    id: 502,
+                                    modulename: "assign",
+                                    name: "יש להגיש את SEB simulation",
+                                    activityname: "SEB simulation",
+                                    timesort: nowTs + 86400 * 5,
+                                    overdue: false,
+                                    course: { id: 757, fullname: "מבוא למדעי המחשב מ'/ח' - 02340114/7" },
+                                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=70999&action=editsubmission" }
+                                }
+                            ]
+                        }
+                    }])
+                };
+            }
+            if (u.includes("core_course_get_enrolled_courses_by_timeline_classification")) {
+                return { json: async () => ([{ error: false, data: { courses: [] } }]) };
+            }
+            if (u === "https://moodle26.technion.ac.il/mod/quiz/view.php?id=11306") {
+                return { text: async () => lockedQuizHtml };
+            }
+            if (u === "https://moodle26.technion.ac.il/mod/assign/view.php?id=70999") {
+                return { text: async () => assignGradedHtml };
+            }
+            return { text: async () => "" };
+        };
+
+        const syncRes = await executeMoodleSync({
+            cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+            moodleUrl: "https://moodle26.technion.ac.il",
+            fetchImpl: mockFetch,
+            nowTs
+        });
+
+        return {
+            lockedQuizStatus,
+            sebGradedStatus,
+            assignGradedStatus,
+            inProgressStatus,
+            ungradedAssignStatus,
+            fetchedUrls,
+            syncRes
+        };
+        """,
+    )
+    assert res["lockedQuizStatus"]["completed"] is True
+    assert res["sebGradedStatus"]["completed"] is True
+    assert res["assignGradedStatus"]["completed"] is True
+    assert res["inProgressStatus"]["completed"] is False
+    assert res["ungradedAssignStatus"]["completed"] is False
+    assert "https://moodle26.technion.ac.il/mod/assign/view.php?id=70999" in res["fetchedUrls"]
+    assert all("action=editsubmission" not in u for u in res["fetchedUrls"])
+    tasks_by_id = {t["id"]: t for t in res["syncRes"]["assignments"]}
+    assert tasks_by_id["moodle:11306"]["completed"] is True
+    assert tasks_by_id["moodle:70999"]["completed"] is True
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
@@ -895,3 +1048,5 @@ if __name__ == "__main__":
     print("PASS: test_ios_auth_mitigations_and_deadline_grace")
     test_gradescope_parsing_and_sync()
     print("PASS: test_gradescope_parsing_and_sync")
+    test_moodle_quiz_locked_and_graded_status()
+    print("PASS: test_moodle_quiz_locked_and_graded_status")

@@ -19,7 +19,7 @@ let state = {
   selectedCourses: null, // null = all courses selected; Set<string> = specific course_keys selected
   dueFilter: "all",
   customDueDate: "",
-  courseSort: {}, // { [course_key]: { field: 'due'|'title'|'source'|'status'|'start', dir: 'asc'|'desc' } }
+  courseSort: {}, // { [course_key]: { field: 'due'|'title'|'source'|'status', dir: 'asc'|'desc' } }
   courseExpanded: {}, // { [course_key]: boolean } — defaults to true
   excludedCourses: new Set(),
   selectNoneCourses: false,
@@ -38,7 +38,7 @@ function compareTaskTitlesNatural(a, b) {
 
 function isExcludedClientTask(task) {
   if (!task || typeof task !== "object") return true;
-  if (String(task.modname || "").toLowerCase() === "zoom") return true;
+  if (String(task.module || task.modname || "").toLowerCase() === "zoom") return true;
   if (/\bsandbox\b/i.test(String(task.title || ""))) return true;
   const text = `${task.title || ""} ${task.raw_status || ""}`;
   return /מילואים|מלואים|miluim|reserve\s+duty/i.test(text);
@@ -250,12 +250,6 @@ function sortCourseTasks(tasks, courseKey) {
       cmp = String(a.source || "").localeCompare(String(b.source || ""));
     } else if (sortCfg.field === "status") {
       cmp = getStatusRank(a) - getStatusRank(b);
-    } else if (sortCfg.field === "start") {
-      // Null start timestamps always go last regardless of asc/desc
-      if (a.start_timestamp === null && b.start_timestamp !== null) return 1;
-      if (a.start_timestamp !== null && b.start_timestamp === null) return -1;
-      cmp = (a.start_timestamp || 0) - (b.start_timestamp || 0);
-      return cmp !== 0 ? cmp * mult : compareTaskTitlesNatural(a.title, b.title);
     } else {
       // 'due' (End Date) — null due timestamps always go last regardless of asc/desc
       if (a.due_timestamp === null && b.due_timestamp !== null) return 1;
@@ -413,7 +407,6 @@ function renderDashboard() {
     };
 
     const rowsHtml = sortedTasks.map((t) => {
-      const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const safeTitle = escapeHtml(t.title);
@@ -432,7 +425,6 @@ function renderDashboard() {
             </div>
           </td>
           <td>${getSourceBadgeHtml(t.source)}</td>
-          <td>${formatDateCellHtml(startDisp)}</td>
           <td>${formatDateCellHtml(dueDisp)}</td>
           <td><span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span></td>
         </tr>
@@ -440,7 +432,6 @@ function renderDashboard() {
     }).join("");
 
     const mobileCardsHtml = sortedTasks.map((t) => {
-      const startDisp = formatTimestampDisplay(t.start_timestamp, t.open_state === "not_open", false);
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const primaryHref = escapeHtml(t.launch_url || t.url);
@@ -453,14 +444,8 @@ function renderDashboard() {
             ${getSourceBadgeHtml(t.source)}
           </div>
           <div class="mobile-dates-grid">
-            <div>
-              <span class="mobile-date-label">תאריך פתיחה</span>
-              ${formatDateCellHtml(startDisp)}
-            </div>
-            <div>
-              <span class="mobile-date-label">תאריך סיום</span>
-              ${formatDateCellHtml(dueDisp)}
-            </div>
+            <span class="mobile-date-label">תאריך סיום</span>
+            ${formatDateCellHtml(dueDisp)}
           </div>
           <div>
             <span class="${getStatusBadgeClass(t, nowSec)}">${safeProgress}</span>
@@ -497,7 +482,6 @@ function renderDashboard() {
               <option value="title" ${sortState.field === "title" ? "selected" : ""}>שם מטלה</option>
               <option value="source" ${sortState.field === "source" ? "selected" : ""}>מקור</option>
               <option value="status" ${sortState.field === "status" ? "selected" : ""}>סטטוס השלמה</option>
-              <option value="start" ${sortState.field === "start" ? "selected" : ""}>תאריך פתיחה</option>
             </select>
             <button type="button" class="course-sort-dir-btn" title="הפוך כיוון מיון" data-sort-dir="${group.course_key}">${dirArrow}</button>
           </div>
@@ -508,11 +492,10 @@ function renderDashboard() {
         <table class="task-table">
           <thead>
             <tr>
-              <th style="width: 34%;">${thButtonHtml("title", "מטלה")}</th>
-              <th style="width: 12%;">${thButtonHtml("source", "מקור")}</th>
-              <th style="width: 17%;">${thButtonHtml("start", "תאריך פתיחה")}</th>
-              <th style="width: 17%;">${thButtonHtml("due", "תאריך סיום")}</th>
-              <th style="width: 20%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
+              <th style="width: 44%;">${thButtonHtml("title", "מטלה")}</th>
+              <th style="width: 14%;">${thButtonHtml("source", "מקור")}</th>
+              <th style="width: 20%;">${thButtonHtml("due", "תאריך סיום")}</th>
+              <th style="width: 22%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -599,18 +582,23 @@ async function runSync() {
     const moodleTasks = (moodleData.assignments || []).filter(t => !isExcludedClientTask(t));
 
     if (moodleData.authExpired) {
-      // Fast iCal fallback returned Moodle deadlines while session cookies expired; preserve cached WeBWorK tasks
-      const existingWwTasks = state.assignments.filter(t => t.source === "WeBWorK" && !isExcludedClientTask(t));
-      state.assignments = [...moodleTasks, ...existingWwTasks];
-      renderDashboard();
+      // Session expired: keep any cached tasks steady instead of flashing unverified iCal events before re-auth
       setSyncBanner(false);
       await openAuthModal({ autoSubmit: true });
       return;
     }
 
-    state.assignments = [...moodleTasks];
-    applyCoursePrefsToSelection();
-    renderDashboard();
+    const hadCachedTasks = state.assignments.length > 0;
+    const wwLinks = moodleData.webworkLinks || [];
+    const gsLinks = moodleData.gradescopeLinks || [];
+
+    // On a cold start (empty dashboard), render verified Moodle tasks immediately so subsequent external tasks are only added.
+    // On a reload (cached tasks already visible), wait for external tools and commit atomically to prevent flicker/disappearing rows.
+    if (!hadCachedTasks) {
+      state.assignments = [...moodleTasks];
+      applyCoursePrefsToSelection();
+      renderDashboard();
+    }
 
     // Step 2: Fetch WeBWorK & Gradescope courses in parallel
     const syncExternalTool = async (endpoint, links) => {
@@ -642,8 +630,6 @@ async function runSync() {
       return tasks;
     };
 
-    const wwLinks = moodleData.webworkLinks || [];
-    const gsLinks = moodleData.gradescopeLinks || [];
     if (wwLinks.length > 0 || gsLinks.length > 0) {
       const sourcesLabel = [
         wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
@@ -657,6 +643,8 @@ async function runSync() {
       ]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
       state.assignments = [...moodleTasks, ...wwTasks, ...gsTasks];
+    } else {
+      state.assignments = [...moodleTasks];
     }
 
     state.fetchedAt = new Date().toISOString();
@@ -1235,7 +1223,16 @@ function restoreFilterPrefs() {
   }
   state.selectNoneCourses = Boolean(prefs.selectNoneCourses);
   if (prefs.courseSort && typeof prefs.courseSort === "object") {
-    state.courseSort = prefs.courseSort;
+    const normalizedSort = {};
+    for (const [k, cfg] of Object.entries(prefs.courseSort)) {
+      if (cfg && typeof cfg === "object") {
+        normalizedSort[k] = {
+          field: cfg.field === "start" ? "due" : (cfg.field || "due"),
+          dir: cfg.dir === "desc" ? "desc" : "asc"
+        };
+      }
+    }
+    state.courseSort = normalizedSort;
   }
   if (prefs.courseExpanded && typeof prefs.courseExpanded === "object") {
     state.courseExpanded = prefs.courseExpanded;

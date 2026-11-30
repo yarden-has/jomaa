@@ -12,6 +12,19 @@ import {
   parseLtiLaunchForm
 } from "./_lib/html-parsers.js";
 
+function getMoodleStatusCheckUrl(url) {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    if (!/\/mod\/(?:assign|quiz|vpl)\/view\.php$/i.test(u.pathname)) return "";
+    const id = u.searchParams.get("id");
+    if (!id) return "";
+    return `${u.origin}${u.pathname}?id=${encodeURIComponent(id)}`;
+  } catch {
+    return "";
+  }
+}
+
 async function callMoodleAjax(fetchImpl, moodleUrl, sesskey, cookieJar, methodname, args) {
   const endpoint = `${moodleUrl}/lib/ajax/service.php?sesskey=${encodeURIComponent(sesskey)}&info=${encodeURIComponent(methodname)}`;
   const resp = await fetchImpl(endpoint, {
@@ -345,7 +358,6 @@ export async function executeMoodleSync({
   const ltiCandidatesByCourse = new Map();
   const seenWwUrls = new Set();
   const seenGsUrls = new Set();
-  const extraAssignmentsToVerify = [];
   const batchSize = 3;
 
   for (let i = 0; i < courses.length; i += batchSize) {
@@ -416,7 +428,6 @@ export async function executeMoodleSync({
         );
         if (!alreadyExists) {
           moodleAssignments.push(extra);
-          extraAssignmentsToVerify.push(extra);
         }
       }
     }
@@ -452,21 +463,26 @@ export async function executeMoodleSync({
     await Promise.all(probeTasks.map(fn => fn()));
   }
 
-  // 4. Check submission status (and any page-level due dates) on extra course-page assignments in batches of 4
-  for (let i = 0; i < extraAssignmentsToVerify.length; i += 4) {
-    const batch = extraAssignmentsToVerify.slice(i, i + 4);
+  // 4. Check submission/grade status (and any page-level due dates) on all open/closed Moodle activities in batches of 6
+  const assignmentsToVerify = moodleAssignments.filter(
+    (item) => item.open_state !== "not_open" && Boolean(getMoodleStatusCheckUrl(item.url))
+  );
+  for (let i = 0; i < assignmentsToVerify.length; i += 6) {
+    const batch = assignmentsToVerify.slice(i, i + 6);
     await Promise.all(
       batch.map(async (item) => {
-        if (item.open_state === "not_open") return;
+        const statusUrl = getMoodleStatusCheckUrl(item.url);
+        if (!statusUrl) return;
         try {
-          const resp = await fetchImpl(item.url, {
+          const resp = await fetchImpl(statusUrl, {
             method: "GET",
-            headers: { "Cookie": serializeCookieHeader(cookieJar, item.url) }
+            headers: { "Cookie": serializeCookieHeader(cookieJar, statusUrl) }
           });
           const html = await resp.text();
           const status = parseMoodleSubmissionStatus(html, nowTs);
           item.completed = status.completed;
           if (status.completed) {
+            item.overdue = false;
             item.progress_text = status.progress_text;
           }
           if (item.start_timestamp === null && status.start_timestamp !== null) {
