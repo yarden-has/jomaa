@@ -291,6 +291,11 @@ def test_frontend_desktop_and_mobile():
         assert "Gradescope" in default_alg_text
         assert "Sandbox" not in default_alg_text
 
+        # Verify 'תאריך פתיחה' (open date) has been completely removed from table headers, sort options, and mobile cards
+        assert "תאריך פתיחה" not in page.locator("#coursesContainer").inner_text()
+        assert course_cards.nth(0).locator(".task-table thead th").count() == 4
+        assert course_cards.nth(0).locator('.course-sort-select option[value="start"]').count() == 0
+
         # Verify 'completed' chip displays submitted tasks (including active ones with future due dates like HW01 and גיליון 1)
         page.locator('.chip[data-chip="completed"]').click()
         assert course_cards.count() == 2
