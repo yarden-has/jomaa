@@ -12,14 +12,16 @@ import {
   parseLtiLaunchForm
 } from "./_lib/html-parsers.js";
 
-function getMoodleStatusCheckUrl(url) {
+function getMoodleStatusCheckUrl(url, fallbackCmid = "") {
   if (!url) return "";
   try {
     const u = new URL(url);
-    if (!/\/mod\/(?:assign|quiz|vpl)\/view\.php$/i.test(u.pathname)) return "";
-    const id = u.searchParams.get("id");
+    const modMatch = u.pathname.match(/\/mod\/(assign|quiz|vpl)\/[^/]+\.php$/i);
+    if (!modMatch) return "";
+    const mod = modMatch[1].toLowerCase();
+    const id = u.searchParams.get("id") || u.searchParams.get("cmid") || String(fallbackCmid || "");
     if (!id) return "";
-    return `${u.origin}${u.pathname}?id=${encodeURIComponent(id)}`;
+    return `${u.origin}/mod/${mod}/view.php?id=${encodeURIComponent(id)}`;
   } catch {
     return "";
   }
@@ -396,6 +398,13 @@ export async function executeMoodleSync({
             item.open_state = "not_open";
             item.progress_text = "טרם נפתח";
           }
+          if (meta.completed) {
+            item.completed = true;
+            item.overdue = false;
+            if (meta.progress_text) {
+              item.progress_text = meta.progress_text;
+            }
+          }
         }
       }
 
@@ -465,13 +474,13 @@ export async function executeMoodleSync({
 
   // 4. Check submission/grade status (and any page-level due dates) on all open/closed Moodle activities in batches of 6
   const assignmentsToVerify = moodleAssignments.filter(
-    (item) => item.open_state !== "not_open" && Boolean(getMoodleStatusCheckUrl(item.url))
+    (item) => item.open_state !== "not_open" && Boolean(getMoodleStatusCheckUrl(item.url, item.cmid))
   );
   for (let i = 0; i < assignmentsToVerify.length; i += 6) {
     const batch = assignmentsToVerify.slice(i, i + 6);
     await Promise.all(
       batch.map(async (item) => {
-        const statusUrl = getMoodleStatusCheckUrl(item.url);
+        const statusUrl = getMoodleStatusCheckUrl(item.url, item.cmid);
         if (!statusUrl) return;
         try {
           const resp = await fetchImpl(statusUrl, {
@@ -480,8 +489,8 @@ export async function executeMoodleSync({
           });
           const html = await resp.text();
           const status = parseMoodleSubmissionStatus(html, nowTs);
-          item.completed = status.completed;
           if (status.completed) {
+            item.completed = true;
             item.overdue = false;
             item.progress_text = status.progress_text;
           }
