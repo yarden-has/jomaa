@@ -199,6 +199,18 @@ function extractActivityDatesRegion(html) {
   return extractDataRegion(html, "activity-dates");
 }
 
+function parseCompletionInfoBadges(html) {
+  const completionText = extractDataRegion(html, "completion-info");
+  if (!completionText) {
+    return { isCompletionGraded: false, isCompletionSubmitted: false };
+  }
+  const isCompletionGraded =
+    /(?:Done|בוצע|הושלם)\s*:\s*(?:Receive a (?:passing )?grade|קבלת ציון(?:\s+עובר)?|לקבל ציון)/i.test(completionText);
+  const isCompletionSubmitted =
+    /(?:Done|בוצע|הושלם)\s*:\s*(?:Make a submission|(?:ביצוע\s+)?הגשה|הגשת\s+(?:מטלה|בוחן)|השלמת\s+כל\s+הניסיונות|Complete\s+all\s+attempts)/i.test(completionText);
+  return { isCompletionGraded, isCompletionSubmitted };
+}
+
 export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floor(Date.now() / 1000)) {
   const rawHtml = String(html ?? "");
   const cid = course?.id ?? null;
@@ -340,11 +352,15 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
       const mId = href.match(/[?&]id=(\d+)/);
       const cmid = mId ? mId[1] : href;
       const datesText = extractActivityDatesRegion(block);
+      const { isCompletionGraded, isCompletionSubmitted } = parseCompletionInfoBadges(block);
+      const courseBlockCompleted = isCompletionGraded || isCompletionSubmitted;
       if (datesText) {
         const parsedDates = parseMoodleActivityDates(datesText, nowTs);
         activityDatesByCmid[cmid] = {
           ...parsedDates,
-          raw_dates_text: datesText
+          raw_dates_text: datesText,
+          completed: courseBlockCompleted,
+          progress_text: isCompletionGraded ? "הושלם (ניתן ציון)" : (isCompletionSubmitted ? "הושלם (הוגש)" : null)
         };
         const modType = href.includes("assign") ? "assign" : href.includes("quiz") ? "quiz" : "vpl";
         extraAssignments.push({
@@ -362,12 +378,29 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
           start_iso: parsedDates.start_iso,
           due_timestamp: parsedDates.due_timestamp,
           due_iso: parsedDates.due_iso,
-          completed: false,
-          overdue: parsedDates.open_state === "closed",
-          progress_text: parsedDates.open_state === "not_open" ? "טרם נפתח" : "פתוח להגשה",
+          completed: courseBlockCompleted,
+          overdue: courseBlockCompleted ? false : parsedDates.open_state === "closed",
+          progress_text: isCompletionGraded
+            ? "הושלם (ניתן ציון)"
+            : isCompletionSubmitted
+              ? "הושלם (הוגש)"
+              : parsedDates.open_state === "not_open"
+                ? "טרם נפתח"
+                : "פתוח להגשה",
           raw_status: datesText,
           url: href
         });
+      } else if (courseBlockCompleted) {
+        activityDatesByCmid[cmid] = {
+          start_timestamp: null,
+          start_iso: null,
+          due_timestamp: null,
+          due_iso: null,
+          open_state: null,
+          raw_dates_text: "",
+          completed: true,
+          progress_text: isCompletionGraded ? "הושלם (ניתן ציון)" : "הושלם (הוגש)"
+        };
       }
     }
   }
@@ -400,34 +433,42 @@ export function parseMoodleSubmissionStatus(html, nowTs = Math.floor(Date.now() 
   // 2. Moodle Quiz (mod_quiz) exhausted attempts / finished attempt / graded signals
   const isQuizAttemptsExhausted =
     /no\s+more\s+attempts\s+are\s+allowed/i.test(text) ||
-    /לא\s+ניתן\s+לבצע\s+ניסיונות(?:\s+מענה)?\s+נוספים|אין\s+אפשרות\s+לניסיונות(?:\s+מענה)?\s+נוספים|לא\s+מותרים\s+ניסיונות(?:\s+מענה)?\s+נוספים|ניצלת\s+את\s+כל\s+ניסיונות/i.test(text);
+    /(?:לא\s+ניתן|אין\s+אפשרות|לא\s+מורשה)\s+(?:ל|לבצע\s+)ניסיונות(?:\s+מענה)?\s+נוספים|אין\s+(?:יותר\s+)?ניסיונות(?:\s+מענה)?\s+נוספים|לא\s+מותרים\s+ניסיונות(?:\s+מענה)?\s+נוספים|ניצלת\s+את\s+כל\s+(?:ה)?ניסיונות/i.test(text);
 
-  const isQuizGraded =
-    /your\s+final\s+grade\s+for\s+this\s+quiz\s+is/i.test(text) ||
-    /הציון\s+הסופי\s+שלך\s+(?:בבוחן|לבוחן)\s+זה\s+הוא/i.test(text) ||
+  let isQuizGraded =
+    /your\s+final\s+grade\s+(?:for\s+this\s+quiz\s+)?is/i.test(text) ||
+    /הציון\s+הסופי\s+שלך\s+(?:עבור\s+|ב|ל)?בוחן(?:\s+זה)?\s+הוא/i.test(text) ||
     /(?:highest|final)\s+grade\s*:\s*\d/i.test(text) ||
-    /(?:הציון\s+הגבוה\s+ביותר|ציון\s+סופי)\s*:\s*\d/i.test(text);
+    /(?:הציון\s+הגבוה\s+ביותר|ציון\s+סופי|הציון\s+הסופי)\s*:\s*\d/i.test(text);
 
-  let hasFinishedQuizAttempt = false;
-  const quizTableMatch = raw.match(/<table\b[^>]*quizattemptsummary[^>]*>([\s\S]*?)<\/table>/i);
-  if (quizTableMatch) {
+  // Moodle <=4.3 uses `quizattemptsummary`; Moodle 4.4/4.5 (list_of_attempts / attempt_summary_information) uses `quizreviewsummary`
+  let hasFinishedQuizAttempt = /\/mod\/quiz\/review\.php\?[^"']*attempt=\d+/i.test(raw);
+  const quizSummaryTableRe = /<table\b[^>]*quiz(?:attempt|review)summary[^>]*>([\s\S]*?)<\/table>/gi;
+  let quizTableMatch;
+  while ((quizTableMatch = quizSummaryTableRe.exec(raw)) !== null) {
     const tableInner = quizTableMatch[1];
     const tbodyMatch = tableInner.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i);
     const bodyHtml = tbodyMatch ? tbodyMatch[1] : tableInner;
     const bodyText = stripHtmlTags(bodyHtml);
-    if (/\bFinished\b|הושלם|הסתיים|הוגש/i.test(bodyText)) {
+
+    if (/\bFinished\b|הושלם|הסתיים|הסתיימה|הוגש|נשלח|סגור|בוצע/i.test(bodyText)) {
       hasFinishedQuizAttempt = true;
+    }
+
+    const gradeCellMatch = bodyHtml.match(
+      /<(?:th|td)[^>]*>\s*(?:ציון|Grade|Marks|ניקוד)(?:\s*\/[^<]*)?\s*<\/(?:th|td)>\s*<td[^>]*>([\s\S]*?)<\/td>/i
+    );
+    if (gradeCellMatch) {
+      const gradeCellText = stripHtmlTags(gradeCellMatch[1]);
+      if (/\d/.test(gradeCellText) && !/not\s+yet\s+graded|טרם\s+ניתן\s+ציון|לא\s+ניתן\s+ציון/i.test(gradeCellText)) {
+        isQuizGraded = true;
+        hasFinishedQuizAttempt = true;
+      }
     }
   }
 
   // 3. Moodle 4.x Activity Completion badge (only for submission/grade, never plain "View")
-  const completionText = extractDataRegion(raw, "completion-info");
-  const isCompletionGraded =
-    Boolean(completionText) &&
-    /(?:Done|בוצע)\s*:\s*(?:Receive a (?:passing )?grade|קבלת ציון)/i.test(completionText);
-  const isCompletionSubmitted =
-    Boolean(completionText) &&
-    /(?:Done|בוצע)\s*:\s*(?:Make a submission|הגשה|הגשת מטלה)/i.test(completionText);
+  const { isCompletionGraded, isCompletionSubmitted } = parseCompletionInfoBadges(raw);
 
   const isGraded = isAssignGraded || isQuizGraded || isCompletionGraded;
   const isSubmitted =
