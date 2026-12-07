@@ -84,6 +84,10 @@
           <span>הכל</span>
           <span class="chip-count mono-num" id="countAll">0</span>
         </button>
+        <button type="button" class="chip" data-chip="hidden">
+          <span>מוסתרות</span>
+          <span class="chip-count mono-num" id="countHidden">0</span>
+        </button>
       </div>
 
       <button
@@ -159,6 +163,11 @@
       </div>
     </div>
   </main>
+
+  <div class="undo-toast" id="undoToast" data-visible="false" role="status" aria-live="polite">
+    <span class="undo-toast-text" id="undoToastText"></span>
+    <button type="button" class="undo-toast-btn" id="undoToastBtn">בטל</button>
+  </div>
 
   <!-- Login & 40-Second 2FA Modal -->
   <div class="modal-backdrop" id="authModal" data-open="false">

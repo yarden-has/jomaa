@@ -414,6 +414,12 @@ input:focus-visible {
   width: 100%;
 }
 
+.btn-sm {
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+}
+
 html[data-theme="dark"] .theme-icon-moon {
   display: none;
 }
@@ -856,6 +862,10 @@ select.compact-select,
   color: var(--status-done-text);
 }
 
+.summary-hidden {
+  color: var(--text-muted);
+}
+
 .course-sort-group {
   display: inline-flex;
   align-items: center;
@@ -976,6 +986,16 @@ select.compact-select,
 }
 
 .task-table tbody tr.row-done:hover {
+  opacity: 1;
+}
+
+.task-table tbody tr.row-hidden,
+.mobile-task-card.row-hidden {
+  opacity: 0.85;
+}
+
+.task-table tbody tr.row-hidden:hover,
+.mobile-task-card.row-hidden:hover {
   opacity: 1;
 }
 
@@ -1146,6 +1166,136 @@ select.compact-select,
   color: var(--status-future-text);
 }
 
+/* Status Cell & Per-Task Hide/Restore Actions */
+.status-cell-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.task-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: var(--radius-flap);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 140ms ease, color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.task-action-svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+.task-hide-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  opacity: 0.55;
+}
+
+.task-table tbody tr:hover .task-hide-btn,
+.task-hide-btn:hover,
+.task-hide-btn:focus-visible {
+  opacity: 1;
+}
+
+.task-hide-btn:hover,
+.task-hide-btn:focus-visible {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-surface-elevated);
+}
+
+.task-restore-btn {
+  min-height: 28px;
+  padding: 3px 9px;
+  gap: 5px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+}
+
+.task-restore-btn:hover,
+.task-restore-btn:focus-visible {
+  border-color: var(--accent-amber-border);
+  color: var(--accent-amber-text);
+  background: var(--accent-amber-bg);
+}
+
+.hidden-tasks-bar {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-control);
+  padding: 10px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+  color: var(--text-secondary);
+}
+
+.undo-toast {
+  position: fixed;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(460px, calc(100vw - 24px));
+  width: max-content;
+  display: none;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-control);
+  box-shadow: var(--shadow-menu);
+  z-index: 80;
+}
+
+.undo-toast[data-visible="true"] {
+  display: flex;
+}
+
+.undo-toast-text {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.undo-toast-btn {
+  background: transparent;
+  border: 1px solid var(--accent-amber-border);
+  border-radius: var(--radius-flap);
+  color: var(--accent-amber-text);
+  padding: 3px 10px;
+  font-family: var(--font-sans);
+  font-size: 0.82rem;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.undo-toast-btn:hover {
+  background: var(--accent-amber-bg);
+}
+
 /* Mobile Concourse Rows (Zero Nested Box Clutter) */
 .mobile-task-list {
   display: none;
@@ -1193,6 +1343,13 @@ select.compact-select,
 
 .mobile-task-title-group .row-lamp {
   margin-top: 7px;
+}
+
+.mobile-task-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
 .mobile-task-bottom {
@@ -1598,6 +1755,20 @@ select.compact-select,
   .mobile-task-list {
     display: flex;
   }
+
+  .task-hide-btn {
+    opacity: 1;
+    width: 30px;
+    height: 30px;
+    border-color: var(--border-default);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+  }
+
+  .undo-toast {
+    width: calc(100vw - 24px);
+    justify-content: space-between;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -1606,6 +1777,7 @@ select.compact-select,
   .countdown-fill,
   .btn,
   .chip,
+  .task-action-btn,
   .flap-tick,
   .sync-lamp,
   .auth-spinner {
