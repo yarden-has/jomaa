@@ -5,7 +5,8 @@ const STORAGE_KEYS = {
   CREDS: "technion_local_creds_v1",
   CAL_PROP: "technion_moodle_cal_prop_v1",
   FILTERS: "technion_filter_prefs_v1",
-  THEME: "technion_theme_v1"
+  THEME: "technion_theme_v1",
+  HIDDEN_TASKS: "technion_hidden_tasks_v1"
 };
 
 const SSO_COOLDOWN_MS = 60_000;
@@ -23,6 +24,9 @@ let state = {
   courseExpanded: {}, // { [course_key]: boolean } — defaults to true
   excludedCourses: new Set(),
   selectNoneCourses: false,
+  hiddenTaskIds: new Set(),
+  lastHiddenTaskId: null,
+  undoToastTimer: null,
   activeAttemptId: null,
   twoFaCountdownInterval: null
 };
@@ -42,6 +46,76 @@ function isExcludedClientTask(task) {
   if (/\bsandbox\b/i.test(String(task.title || ""))) return true;
   const text = `${task.title || ""} ${task.raw_status || ""}`;
   return /מילואים|מלואים|miluim|reserve\s+duty/i.test(text);
+}
+
+function getTaskId(task) {
+  if (task && task.id) return String(task.id);
+  return `${task?.source || "task"}:${task?.course_key || ""}:${task?.title || ""}:${task?.url || ""}`;
+}
+
+function isTaskHidden(task) {
+  return state.hiddenTaskIds.has(getTaskId(task));
+}
+
+function loadHiddenTasks() {
+  const arr = loadJson(STORAGE_KEYS.HIDDEN_TASKS, []);
+  state.hiddenTaskIds = Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+}
+
+function saveHiddenTasks() {
+  saveJson(STORAGE_KEYS.HIDDEN_TASKS, Array.from(state.hiddenTaskIds));
+}
+
+function hideUndoToast() {
+  clearTimeout(state.undoToastTimer);
+  state.undoToastTimer = null;
+  state.lastHiddenTaskId = null;
+  const toast = document.getElementById("undoToast");
+  if (toast) toast.setAttribute("data-visible", "false");
+}
+
+function showUndoToast(task) {
+  clearTimeout(state.undoToastTimer);
+  state.lastHiddenTaskId = getTaskId(task);
+  const textEl = document.getElementById("undoToastText");
+  const toast = document.getElementById("undoToast");
+  if (textEl) {
+    textEl.textContent = `המטלה "${task?.title || ""}" הוסתרה`;
+  }
+  if (toast) {
+    toast.setAttribute("data-visible", "true");
+  }
+  state.undoToastTimer = setTimeout(() => {
+    hideUndoToast();
+  }, 5000);
+}
+
+function hideTask(taskId) {
+  if (!taskId) return;
+  const idStr = String(taskId);
+  state.hiddenTaskIds.add(idStr);
+  saveHiddenTasks();
+  const task = state.assignments.find((t) => getTaskId(t) === idStr);
+  renderDashboard();
+  showUndoToast(task || { id: idStr, title: "" });
+}
+
+function unhideTask(taskId) {
+  if (!taskId) return;
+  const idStr = String(taskId);
+  state.hiddenTaskIds.delete(idStr);
+  saveHiddenTasks();
+  if (state.lastHiddenTaskId === idStr) {
+    hideUndoToast();
+  }
+  renderDashboard();
+}
+
+function restoreAllHiddenTasks() {
+  state.hiddenTaskIds.clear();
+  saveHiddenTasks();
+  hideUndoToast();
+  renderDashboard();
 }
 
 // --- Storage Helpers ---
@@ -259,6 +333,14 @@ function getSortSvg(dir, isActive = true) {
   return '<svg class="sort-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m18 15-6-6-6 6"/></svg>';
 }
 
+function getHideTaskSvg() {
+  return '<svg class="task-action-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"/><path d="M6.61 6.61A13.526 13.526 0 0 0 2 12s3 7 10 7a9.74 9.74 0 0 0 5.39-1.61"/><line x1="2" x2="22" y1="2" y2="22"/></svg>';
+}
+
+function getRestoreTaskSvg() {
+  return '<svg class="task-action-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+}
+
 function setCountWithFlap(id, value) {
   const el = document.getElementById(id);
   if (!el) return;
@@ -300,15 +382,18 @@ function sortCourseTasks(tasks, courseKey) {
 }
 
 function updateSummaryCounts() {
-  const all = state.assignments.filter(t => !isExcludedClientTask(t));
-  const openIncomplete = all.filter(t => t.open_state === "open" && !t.completed).length;
-  const notOpen = all.filter(t => t.open_state === "not_open").length;
-  const completed = all.filter(t => t.completed).length;
+  const nonExcluded = state.assignments.filter(t => !isExcludedClientTask(t));
+  const visible = nonExcluded.filter(t => !isTaskHidden(t));
+  const hidden = nonExcluded.filter(t => isTaskHidden(t));
+  const openIncomplete = visible.filter(t => t.open_state === "open" && !t.completed).length;
+  const notOpen = visible.filter(t => t.open_state === "not_open").length;
+  const completed = visible.filter(t => t.completed).length;
 
-  setCountWithFlap("countAll", all.length);
+  setCountWithFlap("countAll", visible.length);
   setCountWithFlap("countOpen", openIncomplete);
   setCountWithFlap("countNotOpen", notOpen);
   setCountWithFlap("countCompleted", completed);
+  setCountWithFlap("countHidden", hidden.length);
 }
 
 function updateMobileFilterIndicator(totalCourses) {
@@ -398,6 +483,19 @@ function renderDashboard() {
   const container = document.getElementById("coursesContainer");
   container.innerHTML = "";
 
+  const isHiddenView = state.activeStatusChip === "hidden";
+  const totalHiddenCount = state.assignments.filter(t => !isExcludedClientTask(t) && isTaskHidden(t)).length;
+
+  if (isHiddenView && totalHiddenCount > 0) {
+    const bar = document.createElement("div");
+    bar.className = "hidden-tasks-bar";
+    bar.innerHTML = `
+      <span>מוצגות מטלות שהסתרת ידנית. ניתן לשחזר כל מטלה חזרה ללוח.</span>
+      <button type="button" class="btn btn-secondary btn-sm" id="restoreAllHiddenBtn" data-restore-all-hidden>שחזר הכל</button>
+    `;
+    container.appendChild(bar);
+  }
+
   let renderedCount = 0;
 
   for (const group of courseGroups) {
@@ -406,10 +504,15 @@ function renderDashboard() {
     }
 
     const filteredTasks = group.tasks.filter((t) => {
-      // Status chip filter
-      if (state.activeStatusChip === "open_incomplete" && (t.open_state !== "open" || t.completed)) return false;
-      if (state.activeStatusChip === "not_open" && t.open_state !== "not_open") return false;
-      if (state.activeStatusChip === "completed" && !t.completed) return false;
+      if (isHiddenView) {
+        if (!isTaskHidden(t)) return false;
+      } else {
+        if (isTaskHidden(t)) return false;
+        // Status chip filter
+        if (state.activeStatusChip === "open_incomplete" && (t.open_state !== "open" || t.completed)) return false;
+        if (state.activeStatusChip === "not_open" && t.open_state !== "not_open") return false;
+        if (state.activeStatusChip === "completed" && !t.completed) return false;
+      }
 
       // End Date filter
       if (state.dueFilter === "72h" && !isDueWithinHours(t, 72, nowSec)) return false;
@@ -441,16 +544,20 @@ function renderDashboard() {
     const futureCount = filteredTasks.filter(t => t.open_state === "not_open").length;
 
     const summaryParts = [];
-    if (urgentCount > 0) {
-      summaryParts.push(`<span class="summary-urgent">${urgentCount === 1 ? "דחופה אחת" : `${urgentCount} דחופות`}</span>`);
-    } else if (openCount > 0) {
-      summaryParts.push(`<span>${openCount === 1 ? "פתוחה אחת" : `${openCount} פתוחות`}</span>`);
-    }
-    if (doneCount > 0 && state.activeStatusChip !== "open_incomplete") {
-      summaryParts.push(`<span class="summary-done">${doneCount === 1 ? "הושלמה אחת" : `${doneCount} הושלמו`}</span>`);
-    }
-    if (futureCount > 0 && state.activeStatusChip !== "open_incomplete") {
-      summaryParts.push(`<span>${futureCount === 1 ? "עתידית אחת" : `${futureCount} עתידיות`}</span>`);
+    if (isHiddenView) {
+      summaryParts.push(`<span class="summary-hidden">${filteredTasks.length === 1 ? "מוסתרת אחת" : `${filteredTasks.length} מוסתרות`}</span>`);
+    } else {
+      if (urgentCount > 0) {
+        summaryParts.push(`<span class="summary-urgent">${urgentCount === 1 ? "דחופה אחת" : `${urgentCount} דחופות`}</span>`);
+      } else if (openCount > 0) {
+        summaryParts.push(`<span>${openCount === 1 ? "פתוחה אחת" : `${openCount} פתוחות`}</span>`);
+      }
+      if (doneCount > 0 && state.activeStatusChip !== "open_incomplete") {
+        summaryParts.push(`<span class="summary-done">${doneCount === 1 ? "הושלמה אחת" : `${doneCount} הושלמו`}</span>`);
+      }
+      if (futureCount > 0 && state.activeStatusChip !== "open_incomplete") {
+        summaryParts.push(`<span>${futureCount === 1 ? "עתידית אחת" : `${futureCount} עתידיות`}</span>`);
+      }
     }
 
     const thButtonHtml = (fieldKey, label) => {
@@ -467,17 +574,21 @@ function renderDashboard() {
     const rowsHtml = sortedTasks.map((t) => {
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const visualState = getTaskVisualState(t, nowSec);
-      const rowStateClass = visualState !== "open" ? `row-${visualState}` : "";
+      const rowStateClass = isHiddenView ? "row-hidden" : (visualState !== "open" ? `row-${visualState}` : "");
       const lampStateClass = `lamp-${visualState}`;
       const statusStateClass = `status-${visualState}`;
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const safeTitle = escapeHtml(t.title);
+      const safeTaskId = escapeHtml(getTaskId(t));
       const safeUrl = escapeHtml(t.url);
       const safeLaunchUrl = escapeHtml(t.launch_url);
       const safeProgress = escapeHtml(t.progress_text || "פתוח");
       const ltiLink = t.launch_url && t.launch_url !== t.url
         ? `<a href="${safeLaunchUrl}" target="_blank" rel="noopener" class="lti-helper-link" title="פתיחה ישירה דרך חיבור Moodle LTI">(כניסה דרך Moodle)</a>`
         : "";
+      const actionBtnHtml = isHiddenView
+        ? `<button type="button" class="task-action-btn task-restore-btn" data-unhide-task="${safeTaskId}" aria-label="שחזר מטלה: ${safeTitle}" title="שחזר מטלה ללוח">${getRestoreTaskSvg()}<span>שחזר</span></button>`
+        : `<button type="button" class="task-action-btn task-hide-btn" data-hide-task="${safeTaskId}" aria-label="הסתר מטלה: ${safeTitle}" title="הסתר מטלה">${getHideTaskSvg()}</button>`;
       return `
         <tr class="${rowStateClass}">
           <td>
@@ -491,7 +602,12 @@ function renderDashboard() {
           </td>
           <td>${formatDateCellHtml(dueDisp, visualState)}</td>
           <td>${getSourceBadgeHtml(t.source)}</td>
-          <td><span class="status-label ${statusStateClass}">${safeProgress}</span></td>
+          <td>
+            <div class="status-cell-wrap">
+              <span class="status-label ${statusStateClass}">${safeProgress}</span>
+              ${actionBtnHtml}
+            </div>
+          </td>
         </tr>
       `;
     }).join("");
@@ -499,13 +615,17 @@ function renderDashboard() {
     const mobileCardsHtml = sortedTasks.map((t) => {
       const dueDisp = formatTimestampDisplay(t.due_timestamp, t.open_state === "not_open", true);
       const visualState = getTaskVisualState(t, nowSec);
-      const rowStateClass = visualState !== "open" ? `row-${visualState}` : "";
+      const rowStateClass = isHiddenView ? "row-hidden" : (visualState !== "open" ? `row-${visualState}` : "");
       const lampStateClass = `lamp-${visualState}`;
       const statusStateClass = `status-${visualState}`;
       const ltrClass = isLtrString(t.title) ? "ltr-title" : "";
       const primaryHref = escapeHtml(t.launch_url || t.url);
       const safeTitle = escapeHtml(t.title);
+      const safeTaskId = escapeHtml(getTaskId(t));
       const safeProgress = escapeHtml(t.progress_text || "פתוח");
+      const actionBtnHtml = isHiddenView
+        ? `<button type="button" class="task-action-btn task-restore-btn" data-unhide-task="${safeTaskId}" aria-label="שחזר מטלה: ${safeTitle}" title="שחזר מטלה ללוח">${getRestoreTaskSvg()}<span>שחזר</span></button>`
+        : `<button type="button" class="task-action-btn task-hide-btn" data-hide-task="${safeTaskId}" aria-label="הסתר מטלה: ${safeTitle}" title="הסתר מטלה">${getHideTaskSvg()}</button>`;
       return `
         <div class="mobile-task-card ${rowStateClass}">
           <div class="mobile-task-top">
@@ -513,7 +633,10 @@ function renderDashboard() {
               <span class="row-lamp ${lampStateClass}" aria-hidden="true"></span>
               <a href="${primaryHref}" target="_blank" rel="noopener" class="task-link ${ltrClass}">${safeTitle}</a>
             </div>
-            ${getSourceBadgeHtml(t.source)}
+            <div class="mobile-task-top-actions">
+              ${getSourceBadgeHtml(t.source)}
+              ${actionBtnHtml}
+            </div>
           </div>
           <div class="mobile-task-bottom">
             ${formatDateCellHtml(dueDisp, visualState)}
@@ -561,10 +684,10 @@ function renderDashboard() {
         <table class="task-table">
           <thead>
             <tr>
-              <th style="width: 44%;">${thButtonHtml("title", "מטלה")}</th>
-              <th style="width: 24%;">${thButtonHtml("due", "תאריך סיום")}</th>
+              <th style="width: 42%;">${thButtonHtml("title", "מטלה")}</th>
+              <th style="width: 23%;">${thButtonHtml("due", "תאריך סיום")}</th>
               <th style="width: 12%;">${thButtonHtml("source", "מקור")}</th>
-              <th style="width: 20%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
+              <th style="width: 23%;">${thButtonHtml("status", "סטטוס והתקדמות")}</th>
             </tr>
           </thead>
           <tbody>${rowsHtml}</tbody>
@@ -576,12 +699,25 @@ function renderDashboard() {
   }
 
   if (renderedCount === 0) {
-    container.innerHTML = `
-      <div class="empty-state-card">
+    const emptyCard = document.createElement("div");
+    emptyCard.className = "empty-state-card";
+    if (isHiddenView && totalHiddenCount === 0) {
+      emptyCard.innerHTML = `
+        <p class="empty-state-title">אין מטלות מוסתרות.</p>
+        <p class="empty-state-sub">ניתן להסתיר מטלות שאינן רלוונטיות באמצעות כפתור ההסתרה בכל שורת מטלה.</p>
+      `;
+    } else if (isHiddenView && totalHiddenCount > 0) {
+      emptyCard.innerHTML = `
+        <p class="empty-state-title">לא נמצאו מטלות מוסתרות התואמות את הסינון הנוכחי.</p>
+        <p class="empty-state-sub">נסה לבחור קורסים נוספים או להרחיב את טווח התאריכים.</p>
+      `;
+    } else {
+      emptyCard.innerHTML = `
         <p class="empty-state-title">לא נמצאו מטלות התואמות את הסינון הנוכחי.</p>
         <p class="empty-state-sub">נסה להחליף סטטוס, לבחור קורסים נוספים או להרחיב את טווח התאריכים.</p>
-      </div>
-    `;
+      `;
+    }
+    container.appendChild(emptyCard);
   }
 }
 
@@ -1235,6 +1371,30 @@ function bindEvents() {
       state.courseSort[key] = curr;
       saveFilterPrefs();
       renderDashboard();
+      return;
+    }
+
+    const hideBtn = ev.target.closest("[data-hide-task]");
+    if (hideBtn) {
+      hideTask(hideBtn.getAttribute("data-hide-task"));
+      return;
+    }
+
+    const unhideBtn = ev.target.closest("[data-unhide-task]");
+    if (unhideBtn) {
+      unhideTask(unhideBtn.getAttribute("data-unhide-task"));
+      return;
+    }
+
+    const restoreAllBtn = ev.target.closest("[data-restore-all-hidden]");
+    if (restoreAllBtn) {
+      restoreAllHiddenTasks();
+    }
+  });
+
+  document.getElementById("undoToastBtn")?.addEventListener("click", () => {
+    if (state.lastHiddenTaskId) {
+      unhideTask(state.lastHiddenTaskId);
     }
   });
 
@@ -1335,6 +1495,7 @@ function restoreFilterPrefs() {
 
 function initApp() {
   initTheme();
+  loadHiddenTasks();
   restoreFilterPrefs();
   bindEvents();
 

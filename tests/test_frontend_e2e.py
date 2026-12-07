@@ -226,6 +226,14 @@ def test_frontend_desktop_and_mobile():
 
         # 1. Desktop Viewport Verification (1360x900)
         page = browser.new_page(viewport={"width": 1360, "height": 900})
+        page.add_init_script("""
+            (() => {
+                const realNow = Date.now.bind(Date);
+                const realStart = realNow();
+                const baseMs = 1794650000000; // 2026-11-14T09:53:20Z so Nov 2026 mock due dates stay within 7d
+                Date.now = () => baseMs + (realNow() - realStart);
+            })();
+        """)
 
         def handle_route(route: Route):
             url = route.request.url
@@ -383,6 +391,73 @@ def test_frontend_desktop_and_mobile():
         page.locator("#courseSelectAllBtn").click()
         page.locator("#courseFilterBtn").click()
 
+        # Verify Hide / Ignore Task & Hidden View on Desktop
+        page.locator('.chip[data-chip="open_incomplete"]').click()
+        assert page.locator('.chip[data-chip="hidden"]').count() == 1
+        assert page.locator("#countHidden").inner_text() == "0"
+        assert page.locator("#countOpen").inner_text() == "2"
+        assert page.locator("#countAll").inner_text() == "7"
+
+        # Hide GS-HW1 and verify undo toast + counts
+        page.locator('.task-table [data-hide-task="gradescope:777111:1001"]').click()
+        assert page.locator("#countHidden").inner_text() == "1"
+        assert page.locator("#countOpen").inner_text() == "1"
+        assert page.locator("#countAll").inner_text() == "6"
+        assert "GS-HW1" not in page.locator("#coursesContainer").inner_text()
+        assert page.locator('#undoToast[data-visible="true"]').is_visible() is True
+
+        # Undo via toast button
+        page.locator("#undoToastBtn").click()
+        assert page.locator("#countHidden").inner_text() == "0"
+        assert page.locator("#countOpen").inner_text() == "2"
+        assert page.locator("#countAll").inner_text() == "7"
+        assert "GS-HW1" in page.locator("#coursesContainer").inner_text()
+
+        # Hide GS-HW1 again, reload page, and verify persistence + restore from Hidden view
+        page.locator('.task-table [data-hide-task="gradescope:777111:1001"]').click()
+        assert page.locator("#countHidden").inner_text() == "1"
+        page.reload(wait_until="domcontentloaded")
+        assert page.locator("#countHidden").inner_text() == "1"
+        assert page.locator("#countOpen").inner_text() == "1"
+        assert page.locator("#countAll").inner_text() == "6"
+        assert "GS-HW1" not in page.locator("#coursesContainer").inner_text()
+
+        # Switch to 'hidden' chip and inspect/restore GS-HW1
+        page.locator('.chip[data-chip="hidden"]').click()
+        assert page.locator("#restoreAllHiddenBtn").is_visible() is True
+        assert page.locator(".course-card").count() == 1
+        assert page.locator(".course-card").first.get_attribute("data-course-key") == "01040064"
+        assert "GS-HW1" in page.locator(".course-card").first.inner_text()
+
+        page.locator('.task-table [data-unhide-task="gradescope:777111:1001"]').click()
+        assert page.locator("#countHidden").inner_text() == "0"
+        assert "אין מטלות מוסתרות" in page.locator("#coursesContainer").inner_text()
+
+        # Hide two tasks and restore all at once
+        page.locator('.chip[data-chip="open_incomplete"]').click()
+        page.locator('.task-table [data-hide-task="gradescope:777111:1001"]').click()
+        page.locator('.task-table [data-hide-task="moodle:95198"]').click()
+        assert page.locator("#countHidden").inner_text() == "2"
+        assert page.locator("#countOpen").inner_text() == "0"
+        page.locator('.chip[data-chip="hidden"]').click()
+        assert page.locator(".course-card").count() == 2
+        page.locator("#restoreAllHiddenBtn").click()
+        assert page.locator("#countHidden").inner_text() == "0"
+        assert page.locator("#countOpen").inner_text() == "2"
+        page.locator('.chip[data-chip="open_incomplete"]').click()
+        assert "GS-HW1" in page.locator("#coursesContainer").inner_text()
+        assert "תרגיל פתוח 1" in page.locator("#coursesContainer").inner_text()
+
+        # Verify XSS safety when hiding a task with HTML payload in its title
+        page.locator('.chip[data-chip="completed"]').click()
+        page.locator('.task-table [data-hide-task="moodle:29806"]').click()
+        assert page.locator('#undoToast[data-visible="true"]').is_visible() is True
+        assert '<img src=x onerror="window.__xss=1">' in page.locator("#undoToastText").inner_text()
+        assert page.evaluate("() => window.__xss || null") is None
+        page.locator("#undoToastBtn").click()
+        assert page.locator("#countHidden").inner_text() == "0"
+        page.locator('.chip[data-chip="open_incomplete"]').click()
+
         # Verify Auth Modal requirements (no localStorage mention, no 6-digit OTP input, LTR password, loading box)
         page.locator("#openAuthModalBtn").click()
         modal_desc = page.locator("#authCredentialsView .modal-desc").inner_text()
@@ -413,6 +488,19 @@ def test_frontend_desktop_and_mobile():
         # Verify inputs/selects have font-size >= 16px on mobile to prevent iOS Safari auto-zoom
         select_font_size = page.locator("#dueFilter").evaluate("el => parseFloat(getComputedStyle(el).fontSize)")
         assert select_font_size >= 16.0
+
+        # Verify Hide / Restore Task on Mobile Viewport (390x844)
+        page.locator('.mobile-task-list [data-hide-task="gradescope:777111:1001"]').click()
+        assert page.locator("#countHidden").inner_text() == "1"
+        assert page.locator("#countOpen").inner_text() == "1"
+        assert page.evaluate("() => document.documentElement.scrollWidth") <= 390
+        page.locator('.chip[data-chip="hidden"]').click()
+        assert "GS-HW1" in page.locator("#coursesContainer").inner_text()
+        assert page.evaluate("() => document.documentElement.scrollWidth") <= 390
+        page.locator('.mobile-task-list [data-unhide-task="gradescope:777111:1001"]').click()
+        assert page.locator("#countHidden").inner_text() == "0"
+        assert page.locator("#countOpen").inner_text() == "2"
+        page.locator('.chip[data-chip="open_incomplete"]').click()
 
         # 3. Verify iOS SSE stream drop (done: true without SUCCESS event) triggers automatic recovery and completes login
         auth_post_bodies = []
