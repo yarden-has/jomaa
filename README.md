@@ -23,7 +23,7 @@ A stateless web application (`public/` + `api/`) built for Vercel's Free/Hobby t
 - **Compact Filtering & Natural Sorting**:
   - **Status Chips**: Defaults to **`פתוחות`** (open tasks without a submission), with instant switching to **`הושלמו`** (completed/submitted tasks), **`טרם נפתחו`** (tasks not open yet), and **`הכל`** (all tasks).
   - **Multi-Select Course Filter**: Filter by any combination of courses (`בחר הכל` / `נקה הכל` or individual checkboxes).
-  - **End-Date Filter**: Filter tasks due within 72 hours, 7 days, or before a custom date.
+  - **End-Date Filter**: Filter tasks due within 72 hours, 14 days, or before a custom date.
   - **Per-Course Natural Sorting**: Sort tasks within each course by End Date, Task Name (using natural numeric order so `HW2` comes before `HW10`), Source, Completion Status, or Start Date.
   - **Rule-Based Task Exclusion (`api/_lib/task-filters.js`)**: Automatically filters out administrative or non-homework items (such as Zoom links and `מילואים` / reserve-duty modules).
 - **Zero-Database Client Persistence & 2FA Streaming**:
