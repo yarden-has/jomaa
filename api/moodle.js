@@ -442,25 +442,38 @@ export async function executeMoodleSync({
     }
   }
 
-  // 3b. Probe unmatched LTI activities (one per course until Gradescope is found) for courses without a direct Gradescope link
+  // 3b. Probe unmatched LTI activities for courses missing a Gradescope or WeBWorK link
   const coursesWithGs = new Set(gradescopeLinks.map(l => String(l.course_id || l.course_key || "")));
+  const coursesWithWw = new Set(webworkLinks.map(l => String(l.course_id || l.course_key || "")));
   const probeTasks = [];
   for (const [cKey, candidates] of ltiCandidatesByCourse.entries()) {
-    if (coursesWithGs.has(cKey) || !candidates.length) continue;
+    const needsGs = !coursesWithGs.has(cKey);
+    const needsWw = !coursesWithWw.has(cKey);
+    if ((!needsGs && !needsWw) || !candidates.length) continue;
     probeTasks.push(async () => {
+      let foundGs = !needsGs;
+      let foundWw = !needsWw;
       for (const cand of candidates) {
+        if (foundGs && foundWw) break;
         try {
           const resp = await fetchImpl(cand.launch_url, {
             method: "GET",
             headers: { "Cookie": serializeCookieHeader(cookieJar, cand.launch_url) }
           });
           const lhtml = await resp.text();
-          if (/lti\.int\.turnitin\.com\/launch\/gs|gradescope\.com/i.test(lhtml)) {
+          const probeBlob = `${lhtml}\n${resp.url || ""}`;
+          if (!foundGs && /lti\.int\.turnitin\.com\/launch\/gs|gradescope\.com/i.test(probeBlob)) {
             if (!seenGsUrls.has(cand.url)) {
               seenGsUrls.add(cand.url);
               gradescopeLinks.push(cand);
             }
-            break;
+            foundGs = true;
+          } else if (!foundWw && /webwork\.technion\.ac\.il/i.test(probeBlob)) {
+            if (!seenWwUrls.has(cand.url)) {
+              seenWwUrls.add(cand.url);
+              webworkLinks.push(cand);
+            }
+            foundWw = true;
           }
         } catch {
           // ignore LTI probe failure

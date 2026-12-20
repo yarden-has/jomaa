@@ -825,9 +825,16 @@ async function runSync() {
         })
       );
       const tasks = [];
+      const seenTaskIds = new Set();
       for (const res of results) {
         if (Array.isArray(res.assignments)) {
-          tasks.push(...res.assignments.filter(t => !isExcludedClientTask(t)));
+          for (const t of res.assignments) {
+            if (isExcludedClientTask(t)) continue;
+            const tid = t?.id ? String(t.id) : "";
+            if (tid && seenTaskIds.has(tid)) continue;
+            if (tid) seenTaskIds.add(tid);
+            tasks.push(t);
+          }
         }
         if (Array.isArray(res.cookies) && res.cookies.length > 0) {
           cookies = res.cookies;
