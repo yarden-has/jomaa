@@ -516,7 +516,7 @@ function renderDashboard() {
 
       // End Date filter
       if (state.dueFilter === "72h" && !isDueWithinHours(t, 72, nowSec)) return false;
-      if (state.dueFilter === "7d" && !isDueWithinHours(t, 7 * 24, nowSec)) return false;
+      if (state.dueFilter === "14d" && !isDueWithinHours(t, 14 * 24, nowSec)) return false;
       if (state.dueFilter === "custom" && customMaxSec !== null) {
         if (!t.due_timestamp || t.due_timestamp > customMaxSec) return false;
       }
@@ -1456,7 +1456,7 @@ function restoreFilterPrefs() {
     state.activeStatusChip = prefs.activeStatusChip;
   }
   if (typeof prefs.dueFilter === "string") {
-    state.dueFilter = prefs.dueFilter;
+    state.dueFilter = prefs.dueFilter === "7d" ? "14d" : prefs.dueFilter;
   }
   if (typeof prefs.customDueDate === "string") {
     state.customDueDate = prefs.customDueDate;

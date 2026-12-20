@@ -376,7 +376,7 @@ def test_frontend_desktop_and_mobile():
         page.locator("#courseFilterBtn").click()
 
         # Verify filter preferences persist across page reloads
-        page.locator("#dueFilter").select_option("7d")
+        page.locator("#dueFilter").select_option("14d")
         page.locator("#courseFilterBtn").click()
         page.locator('#courseFilterMenu input[data-course-opt="01040012"]').uncheck()
         assert page.locator(".course-card").count() == 1
@@ -384,7 +384,32 @@ def test_frontend_desktop_and_mobile():
         assert page.locator(".course-card").count() == 1
         assert page.locator(".course-card").first.get_attribute("data-course-key") == "01040064"
         assert page.locator('.chip[data-chip="all"]').evaluate("el => el.classList.contains('active')") is True
-        assert page.locator("#dueFilter").input_value() == "7d"
+        assert page.locator("#dueFilter").input_value() == "14d"
+        # Verify legacy saved "7d" preference migrates cleanly to "14d"
+        page.evaluate("""() => {
+            const prefs = JSON.parse(localStorage.getItem('technion_filter_prefs_v1') || '{}');
+            prefs.dueFilter = '7d';
+            localStorage.setItem('technion_filter_prefs_v1', JSON.stringify(prefs));
+        }""")
+        page.reload(wait_until="domcontentloaded")
+        assert page.locator("#dueFilter").input_value() == "14d"
+        # Verify 14d filter includes a task due in 10 days and excludes one due in 15 days
+        page.evaluate("""() => {
+            const origNow = Date.now;
+            Date.now = () => (1795000000 - 10 * 86400) * 1000;
+            try {
+                document.getElementById('dueFilter').dispatchEvent(new Event('change'));
+            } finally { Date.now = origNow; }
+        }""")
+        assert "GS-HW1" in page.locator("#coursesContainer").inner_text()
+        page.evaluate("""() => {
+            const origNow = Date.now;
+            Date.now = () => (1795000000 - 15 * 86400) * 1000;
+            try {
+                document.getElementById('dueFilter').dispatchEvent(new Event('change'));
+            } finally { Date.now = origNow; }
+        }""")
+        assert "GS-HW1" not in page.locator("#coursesContainer").inner_text()
         # Reset filters for subsequent checks
         page.locator("#dueFilter").select_option("all")
         page.locator("#courseFilterBtn").click()

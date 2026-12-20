@@ -22,7 +22,7 @@ A stateless, zero-database Hebrew RTL deadline tracker that unifies Technion Moo
 
 - **Academic workflow**: Semester-long daily/weekly deadline triage across multiple Technion courses, each potentially using any combination of Moodle assignments/quizzes, WeBWorK problem sets, and Gradescope submissions.
 - **Authentication ritual**: Technion Microsoft Entra ID OIDC login with Microsoft Authenticator 2-digit number-matching 2FA, streamed live over SSE with mobile app-switch recovery and anti-lockout circuit-breaker protection. Sessions persist in browser `localStorage` so re-authentication is only needed when cookies expire.
-- **Filtering & sorting**: Default view focuses on open incomplete tasks (`פתוחות`), with quick switching to completed (`הושלמו`), not yet open (`טרם נפתחו`), and all (`הכל`); multi-select course filtering; due-date filtering (72h, 7d, custom date); and per-course natural numeric sorting (e.g., `HW2` before `HW10`).
+- **Filtering & sorting**: Default view focuses on open incomplete tasks (`פתוחות`), with quick switching to completed (`הושלמו`), not yet open (`טרם נפתחו`), and all (`הכל`); multi-select course filtering; due-date filtering (72h, 14d, custom date); and per-course natural numeric sorting (e.g., `HW2` before `HW10`).
 - **Time & locale**: Israeli time (`Asia/Jerusalem`) and Hebrew date conventions.
 - **Companion tooling**: The repository also contains a local Python + Playwright CLI scraper and AI agent skill (`.agents/skills/technion-assignments/`) targeting the same Technion platforms.
 
