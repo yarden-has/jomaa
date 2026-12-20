@@ -161,37 +161,64 @@ export function parseWebworkDates(statusText, setStatusAttr = "", nowTs = Math.f
   const low = text.toLowerCase();
   const attrLow = String(setStatusAttr ?? "").trim().toLowerCase();
 
-  const isFuture =
-    attrLow === "not-open" ||
-    low.includes("ייפתח") ||
-    low.includes("יפתח") ||
-    low.includes("will open");
+  const hasOpenAttr = attrLow === "open" || attrLow === "reduced";
+  const hasNotOpenAttr = attrLow === "not-open";
+  const hasPastDueAttr = attrLow === "past-due";
 
-  const isClosed =
-    attrLow === "past-due" ||
-    low.startsWith("closed") ||
-    low.includes("סגור") ||
-    low.includes("past due");
+  const startsOpen = /^(?:open\b|reduced\b|פתוח|ניקוד\s+(?:חלקי|מופחת))/i.test(text);
+  const startsClosed = /^(?:closed\b|past\s+due\b|סגור|נסגר)/i.test(text);
+  const textWithoutAnswerOpen = text.replace(
+    /(?:answers?|solutions?|תשובות|פתרונות)[^.|]*(?:will\s+open|ייפתחו|יפתחו)[^.|]*/gi,
+    ""
+  );
+  const lowNoAns = textWithoutAnswerOpen.toLowerCase();
 
-  const isOpen = (attrLow === "open" || attrLow === "reduced") || (!isClosed && !isFuture);
+  const isFuture = hasNotOpenAttr
+    ? true
+    : (hasOpenAttr || hasPastDueAttr || startsOpen || startsClosed)
+      ? false
+      : (lowNoAns.includes("ייפתח") || lowNoAns.includes("יפתח") || /\bwill\s+open\b/i.test(lowNoAns));
 
-  const reDate = /(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\s*(?:@|at|ב-?)?\s*(\d{1,2}):(\d{2})\s*(am|pm)?/gi;
+  const isClosed = hasPastDueAttr
+    ? true
+    : (hasOpenAttr || isFuture)
+      ? false
+      : (startsClosed || low.includes("סגור") || low.includes("past due"));
+
+  const reDate = /(?:(\d{4})-(\d{1,2})-(\d{1,2})|(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4}))\s*(?:@|at|ב-?|,)?\s*(\d{1,2}):(\d{2})\s*(am|pm)?/gi;
   const matches = [...text.matchAll(reDate)];
 
+  let prevEnd = 0;
   const parsedDates = matches.map((m) => {
-    const n1 = parseInt(m[1], 10);
-    const n2 = parseInt(m[2], 10);
-    let year = parseInt(m[3], 10);
-    if (year < 100) year += 2000;
-    const day = n2 > 12 ? n2 : n1;
-    const month = n2 > 12 ? n1 : n2;
-    let hour = parseInt(m[4], 10);
-    const minute = parseInt(m[5], 10);
-    const ampm = m[6] ? m[6].toLowerCase() : null;
+    const prefix = text.slice(prevEnd, m.index).toLowerCase();
+    prevEnd = m.index + m[0].length;
+    let year;
+    let month;
+    let day;
+    if (m[1]) {
+      year = parseInt(m[1], 10);
+      month = parseInt(m[2], 10);
+      day = parseInt(m[3], 10);
+    } else {
+      const n1 = parseInt(m[4], 10);
+      const n2 = parseInt(m[5], 10);
+      year = parseInt(m[6], 10);
+      if (year < 100) year += 2000;
+      day = n2 > 12 ? n2 : n1;
+      month = n2 > 12 ? n1 : n2;
+    }
+    let hour = parseInt(m[7], 10);
+    const minute = parseInt(m[8], 10);
+    const ampm = m[9] ? m[9].toLowerCase() : null;
     if (ampm === "pm" && hour < 12) hour += 12;
     if (ampm === "am" && hour === 12) hour = 0;
-    return buildIsraelDate(year, month, day, hour, minute);
+    return { ...buildIsraelDate(year, month, day, hour, minute), prefix };
   });
+
+  const nonAnswerDates = parsedDates.filter(
+    (d) => !/(?:answers?|solutions?|תשובות|פתרונות)/i.test(d.prefix)
+  );
+  const effectiveDates = nonAnswerDates.length > 0 ? nonAnswerDates : parsedDates;
 
   let startTimestamp = null;
   let startIso = null;
@@ -199,28 +226,38 @@ export function parseWebworkDates(statusText, setStatusAttr = "", nowTs = Math.f
   let dueIso = null;
 
   if (isFuture) {
-    if (parsedDates.length >= 1) {
-      startTimestamp = parsedDates[0].ts;
-      startIso = parsedDates[0].iso;
+    if (effectiveDates.length >= 1) {
+      startTimestamp = effectiveDates[0].ts;
+      startIso = effectiveDates[0].iso;
     }
-    if (parsedDates.length >= 2) {
-      dueTimestamp = parsedDates[1].ts;
-      dueIso = parsedDates[1].iso;
+    if (effectiveDates.length >= 2) {
+      dueTimestamp = effectiveDates[1].ts;
+      dueIso = effectiveDates[1].iso;
     }
-  } else {
-    if (parsedDates.length === 1) {
-      dueTimestamp = parsedDates[0].ts;
-      dueIso = parsedDates[0].iso;
-    } else if (parsedDates.length >= 2) {
-      startTimestamp = parsedDates[0].ts;
-      startIso = parsedDates[0].iso;
-      dueTimestamp = parsedDates[parsedDates.length - 1].ts;
-      dueIso = parsedDates[parsedDates.length - 1].iso;
+  } else if (effectiveDates.length === 1) {
+    dueTimestamp = effectiveDates[0].ts;
+    dueIso = effectiveDates[0].iso;
+  } else if (effectiveDates.length >= 2) {
+    if (effectiveDates[0].ts <= nowTs) {
+      startTimestamp = effectiveDates[0].ts;
+      startIso = effectiveDates[0].iso;
     }
+    const dueMatch = [...effectiveDates]
+      .reverse()
+      .find((d) => /\b(?:due|closes)\b|הגשה|נסגר|מועד/i.test(d.prefix));
+    const chosenDue = dueMatch || effectiveDates[effectiveDates.length - 1];
+    dueTimestamp = chosenDue.ts;
+    dueIso = chosenDue.iso;
   }
 
   let openState = "open";
-  if (isFuture || (startTimestamp !== null && startTimestamp > nowTs)) {
+  if (hasNotOpenAttr) {
+    openState = "not_open";
+  } else if (hasPastDueAttr) {
+    openState = "closed";
+  } else if (hasOpenAttr) {
+    openState = "open";
+  } else if (isFuture || (startTimestamp !== null && startTimestamp > nowTs)) {
     openState = "not_open";
   } else if (isClosed || (dueTimestamp !== null && dueTimestamp < nowTs)) {
     openState = "closed";

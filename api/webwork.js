@@ -32,30 +32,61 @@ export async function executeWebworkSync({
   let currentHtml = stepRes.html;
 
   // 2. Auto-submit LTI <form> handshakes (supports both 1-step LTI 1.1 and multi-step LTI 1.3)
-  for (let formHop = 0; formHop < 3; formHop++) {
-    if (currentHtml.includes("set-list-container")) break;
-    const ltiForm = parseLtiLaunchForm(currentHtml);
-    if (!ltiForm || !ltiForm.actionUrl) break;
-
-    const actionUrl = new URL(ltiForm.actionUrl, currentUrl).toString();
-    const formParams = new URLSearchParams();
-    for (const [k, v] of Object.entries(ltiForm.fields)) {
-      formParams.append(k, v);
+  //    or follow Moodle mod/url workaround links to webwork.technion.ac.il
+  for (let formHop = 0; formHop < 4; formHop++) {
+    if (
+      currentHtml.includes("set-list-container") ||
+      parseWebworkSetsPage(currentHtml, currentUrl, {}, nowTs).length > 0
+    ) {
+      break;
     }
 
-    stepRes = await fetchWithCookieJar(
-      fetchImpl,
-      actionUrl,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/x-www-form-urlencoded" },
-        body: formParams.toString()
-      },
-      cookieJar
+    const ltiForm = parseLtiLaunchForm(currentHtml);
+    const hasAuthFields = ltiForm && Object.keys(ltiForm.fields).some(
+      (k) => /^(?:oauth_|lti_|id_token|SAMLResponse|code|state|key|iss)$/i.test(k)
     );
-    cookieJar = stepRes.cookieJar;
-    currentUrl = stepRes.url;
-    currentHtml = stepRes.html;
+    const isLtiOrTargetForm = ltiForm && ltiForm.actionUrl && (
+      /id=["']ltiLaunchForm["']/i.test(currentHtml) ||
+      hasAuthFields ||
+      /webwork|\/mod\/lti\/|\/auth\//i.test(ltiForm.actionUrl)
+    );
+
+    if (isLtiOrTargetForm) {
+      const actionUrl = new URL(ltiForm.actionUrl, currentUrl).toString();
+      const formParams = new URLSearchParams();
+      for (const [k, v] of Object.entries(ltiForm.fields)) {
+        formParams.append(k, v);
+      }
+
+      stepRes = await fetchWithCookieJar(
+        fetchImpl,
+        actionUrl,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: formParams.toString()
+        },
+        cookieJar
+      );
+      cookieJar = stepRes.cookieJar;
+      currentUrl = stepRes.url;
+      currentHtml = stepRes.html;
+      continue;
+    }
+
+    if (!String(currentUrl || "").toLowerCase().includes("webwork")) {
+      const wwAnchorMatch = currentHtml.match(/<a\b[^>]*href=(?:"([^"]*webwork\.technion\.ac\.il[^"]*)"|'([^']*webwork\.technion\.ac\.il[^']*)')/i);
+      const wwHref = wwAnchorMatch ? (wwAnchorMatch[1] || wwAnchorMatch[2]) : "";
+      if (wwHref) {
+        stepRes = await fetchWithCookieJar(fetchImpl, new URL(wwHref, currentUrl).toString(), { method: "GET" }, cookieJar);
+        cookieJar = stepRes.cookieJar;
+        currentUrl = stepRes.url;
+        currentHtml = stepRes.html;
+        continue;
+      }
+    }
+
+    break;
   }
 
   // 3. Extract ww_course_id and ensure we are on the course root page (/webwork2/{ww_course_id}/)
@@ -71,13 +102,10 @@ export async function executeWebworkSync({
       if (parts.length > idx + 2) {
         // Landed inside a specific set; fetch course root
         const rootUrl = `${webworkBaseUrl.replace(/\/$/, "")}/${wwCourseId}/${queryStr}`;
-        const rootResp = await fetchImpl(rootUrl, {
-          method: "GET",
-          headers: { "Cookie": serializeCookieHeader(cookieJar, rootUrl) }
-        });
-        cookieJar = mergeCookieJars(cookieJar, extractSetCookies(rootResp, rootUrl));
-        currentUrl = rootResp.url || rootUrl;
-        currentHtml = await rootResp.text();
+        const rootRes = await fetchWithCookieJar(fetchImpl, rootUrl, { method: "GET" }, cookieJar);
+        cookieJar = rootRes.cookieJar;
+        currentUrl = rootRes.url || rootUrl;
+        currentHtml = rootRes.html;
       }
     }
   } catch {

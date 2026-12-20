@@ -250,15 +250,18 @@ export function parseMoodleCoursePage(html, course, moodleUrl, nowTs = Math.floo
     if (!isDirect) {
       const mId = href.match(/[?&]id=(\d+)/);
       const cmid = mId ? mId[1] : null;
-      launchUrl = isLti && cmid ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}` : href;
+      launchUrl = isLti && cmid
+        ? `${moodleUrl.replace(/\/$/, "")}/mod/lti/launch.php?id=${cmid}`
+        : resolveRelativeUrl(moodleUrl, href);
       type = isLti ? "lti" : "url_mod";
     }
+    const resolvedHref = isDirect ? href : resolveRelativeUrl(moodleUrl, href);
     spec.links.push({
       course_id: cid,
       course_key: courseKey,
       course_name: cname,
       link_text: label || spec.defaultLabel,
-      url: href,
+      url: resolvedHref,
       launch_url: launchUrl,
       type
     });
@@ -555,6 +558,101 @@ export function resolveRelativeUrl(baseUrl, relativeHref) {
   }
 }
 
+function extractBalancedElementsByTag(html, tagName, attrPredicate = null) {
+  const raw = String(html ?? "");
+  const openRe = new RegExp(`<${tagName}\\b([^>]*)>`, "gi");
+  const tagRe = new RegExp(`</?${tagName}\\b[^>]*>`, "gi");
+  const results = [];
+  let openMatch;
+
+  while ((openMatch = openRe.exec(raw)) !== null) {
+    const attrs = openMatch[1] || "";
+    if (attrPredicate && !attrPredicate(attrs)) {
+      continue;
+    }
+    const startIdx = openMatch.index + openMatch[0].length;
+    if (openMatch[0].endsWith("/>")) {
+      results.push({ attrs, innerHtml: "", fullHtml: openMatch[0] });
+      continue;
+    }
+    tagRe.lastIndex = startIdx;
+    let depth = 1;
+    let m;
+    let endIdx = raw.length;
+    let closeEndIdx = raw.length;
+    while ((m = tagRe.exec(raw)) !== null) {
+      if (m[0].startsWith("</")) {
+        depth--;
+        if (depth === 0) {
+          endIdx = m.index;
+          closeEndIdx = m.index + m[0].length;
+          break;
+        }
+      } else if (!m[0].endsWith("/>")) {
+        depth++;
+      }
+    }
+    results.push({
+      attrs,
+      innerHtml: raw.slice(startIdx, endIdx),
+      fullHtml: raw.slice(openMatch.index, closeEndIdx)
+    });
+    openRe.lastIndex = closeEndIdx;
+  }
+
+  return results;
+}
+
+function isWebworkUtilityHref(href) {
+  if (!href) return true;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed === "#" || /^javascript:/i.test(trimmed)) return true;
+  return /\/(?:hardcopy|grades|options|logout|instructor|achievements)(?:\/|\?|$)/i.test(trimmed);
+}
+
+function extractWebworkItemName(itemBody) {
+  const aRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  let aMatch;
+  while ((aMatch = aRe.exec(itemBody)) !== null) {
+    const rawHref = matchHtmlAttr(aMatch[1], "href");
+    if (!rawHref) continue;
+    const h = decodeHtmlEntities(rawHref.trim());
+    if (isWebworkUtilityHref(h)) continue;
+    const candidateName = stripHtmlTags(aMatch[2]);
+    if (!candidateName) continue;
+    return { setName: candidateName, setHref: h };
+  }
+
+  const nameSelectors = [
+    { tag: "div", pred: (a) => /\bdir=["']ltr["']/i.test(a) || /\bfw-(?:bold|semibold)\b/i.test(a) },
+    { tag: "span", pred: (a) => /\bdir=["']ltr["']/i.test(a) || /\bfw-(?:bold|semibold)\b/i.test(a) },
+    { tag: "strong", pred: null }
+  ];
+  for (const sel of nameSelectors) {
+    const els = extractBalancedElementsByTag(itemBody, sel.tag, sel.pred);
+    for (const el of els) {
+      const text = stripHtmlTags(el.innerHtml);
+      if (text) {
+        return { setName: text, setHref: "" };
+      }
+    }
+  }
+
+  // Fallback for not-open items without dir="ltr"/fw-bold: strip .font-sm/.badge blocks and extract leading label
+  let cleaned = itemBody;
+  for (const tag of ["div", "span"]) {
+    const statusBlocks = extractBalancedElementsByTag(cleaned, tag, (a) => /\b(?:font-sm|badge)\b/i.test(a));
+    for (const b of statusBlocks) {
+      cleaned = cleaned.replace(b.fullHtml, " ");
+    }
+  }
+  const plain = stripHtmlTags(cleaned)
+    .replace(/\b(?:open|closed|will\s+open|reduced|past\s+due)\b[\s\S]*$/i, "")
+    .replace(/(?:פתוח|סגור|נסגר|ייפתח|יפתח)[\s\S]*$/, "")
+    .trim();
+  return { setName: plain, setHref: "" };
+}
+
 export function parseWebworkSetsPage(html, pageUrl, courseMeta = {}, nowTs = Math.floor(Date.now() / 1000)) {
   const rawHtml = String(html ?? "");
   let wwCourseId = courseMeta?.webwork_course_id || "";
@@ -581,52 +679,7 @@ export function parseWebworkSetsPage(html, pageUrl, courseMeta = {}, nowTs = Mat
   const results = [];
   const seenSets = new Set();
 
-  // Strategy 1: WeBWorK 2.21+ Bootstrap 5 list-group-item elements
-  const liRegex = /<li\b([^>]*class=["'][^"']*list-group-item[^"']*["'][^>]*)>([\s\S]*?)<\/li>/gi;
-  let liMatch;
-  while ((liMatch = liRegex.exec(rawHtml)) !== null) {
-    const liAttrs = liMatch[1];
-    const liBody = liMatch[2];
-    if (liAttrs.includes("nav-item")) continue;
-
-    const statusAttrMatch = liAttrs.match(/\bdata-set-status=["']([^"']+)["']/i);
-    const setStatusAttr = statusAttrMatch ? statusAttrMatch[1].trim() : "";
-
-    let setName = "";
-    let setHref = "";
-    const aRe = /<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
-    let aMatch;
-    while ((aMatch = aRe.exec(liBody)) !== null) {
-      const h = decodeHtmlEntities(aMatch[1].trim());
-      if (h.includes("hardcopy") || h.includes("grades") || h.includes("options") || h.includes("logout")) {
-        continue;
-      }
-      setHref = h;
-      setName = stripHtmlTags(aMatch[2]);
-      break;
-    }
-
-    if (!setName) {
-      const fallbackNameMatch = liBody.match(/<(?:div|span)\b[^>]*(?:dir=["']ltr["']|class=["'][^"']*fw-bold[^"']*["'])[^>]*>([\s\S]*?)<\/(?:div|span)>/i);
-      if (fallbackNameMatch) {
-        setName = stripHtmlTags(fallbackNameMatch[1]);
-      }
-    }
-
-    if (!setName || seenSets.has(setName)) continue;
-
-    const fontSmRe = /<div\b[^>]*class=["'][^"']*font-sm[^"']*["'][^>]*>([\s\S]*?)<\/div>/gi;
-    const fontSmParts = [];
-    let smMatch;
-    while ((smMatch = fontSmRe.exec(liBody)) !== null) {
-      const t = stripHtmlTags(smMatch[1]);
-      if (t) fontSmParts.push(t);
-    }
-
-    const statusText = fontSmParts.length > 0
-      ? fontSmParts.join(" | ")
-      : stripHtmlTags(liBody).replace(setName, "").trim();
-
+  const buildSetTask = (setName, setHref, statusText, setStatusAttr) => {
     const parsedDates = parseWebworkDates(statusText, setStatusAttr, nowTs);
     seenSets.add(setName);
 
@@ -637,7 +690,7 @@ export function parseWebworkSetsPage(html, pageUrl, courseMeta = {}, nowTs = Mat
       progressText = "נסגר";
     }
 
-    results.push({
+    return {
       id: `webwork:${wwCourseId}:${setName}`,
       source: "WeBWorK",
       course_key: courseKey,
@@ -657,7 +710,88 @@ export function parseWebworkSetsPage(html, pageUrl, courseMeta = {}, nowTs = Mat
       raw_status: statusText,
       url: setHref ? resolveRelativeUrl(pageUrl, setHref) : pageUrl,
       launch_url: launchUrl
-    });
+    };
+  };
+
+  // Strategy 1: WeBWorK 2.21+ Bootstrap 5 list-group-item elements (li or div, with balanced nesting)
+  const isSetListContainer = (a) => /\bid=["']set-list-container["']/i.test(a);
+  const containerEls = [
+    ...extractBalancedElementsByTag(rawHtml, "div", isSetListContainer),
+    ...extractBalancedElementsByTag(rawHtml, "ul", isSetListContainer),
+    ...extractBalancedElementsByTag(rawHtml, "ol", isSetListContainer)
+  ];
+  const scanScope = containerEls.length > 0 ? containerEls.map((c) => c.innerHtml).join("\n") : rawHtml;
+
+  const isSetListItem = (attrs) => /\blist-group-item\b/i.test(attrs) && !/\bnav-item\b/i.test(attrs);
+  const listItems = [
+    ...extractBalancedElementsByTag(scanScope, "li", isSetListItem),
+    ...extractBalancedElementsByTag(scanScope, "div", isSetListItem)
+  ];
+
+  for (const item of listItems) {
+    const setStatusAttr = (matchHtmlAttr(item.attrs, "data-set-status") || "").trim();
+    const { setName, setHref } = extractWebworkItemName(item.innerHtml);
+    if (!setName || seenSets.has(setName)) continue;
+
+    const fontSmBlocks = [
+      ...extractBalancedElementsByTag(item.innerHtml, "div", (a) => /\bfont-sm\b/i.test(a)),
+      ...extractBalancedElementsByTag(item.innerHtml, "span", (a) => /\bfont-sm\b/i.test(a))
+    ];
+    const fontSmParts = fontSmBlocks.map((b) => stripHtmlTags(b.innerHtml)).filter(Boolean);
+
+    const statusText = fontSmParts.length > 0
+      ? fontSmParts.join(" | ")
+      : stripHtmlTags(item.innerHtml).replace(setName, "").trim();
+
+    results.push(buildSetTask(setName, setHref, statusText, setStatusAttr));
+  }
+
+  // Strategy 2: Classic WeBWorK 2 table rows fallback
+  if (results.length === 0) {
+    const rows = extractBalancedElementsByTag(rawHtml, "tr");
+    for (const row of rows) {
+      const cells = [
+        ...extractBalancedElementsByTag(row.innerHtml, "td"),
+        ...extractBalancedElementsByTag(row.innerHtml, "th")
+      ];
+      if (cells.length < 2) continue;
+
+      let setName = "";
+      let setHref = "";
+      const aRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+      let aMatch;
+      while ((aMatch = aRe.exec(row.innerHtml)) !== null) {
+        const rawHref = matchHtmlAttr(aMatch[1], "href");
+        if (!rawHref) continue;
+        const h = decodeHtmlEntities(rawHref.trim());
+        if (isWebworkUtilityHref(h)) continue;
+        const text = stripHtmlTags(aMatch[2]);
+        if (text) {
+          setName = text;
+          setHref = h;
+          break;
+        }
+      }
+
+      if (!setName) {
+        // Check first cell for not-open sets rendered without a link
+        const firstCellMatch = row.innerHtml.match(/<(?:td|th)\b[^>]*>([\s\S]*?)<\/(?:td|th)>/i);
+        const firstCellText = firstCellMatch ? stripHtmlTags(firstCellMatch[1]) : "";
+        const restText = stripHtmlTags(row.innerHtml.slice(firstCellMatch ? firstCellMatch[0].length : 0));
+        if (firstCellText && /\b(?:open|closed|will\s+open)\b|פתוח|סגור|ייפתח|יפתח|\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}/i.test(restText)) {
+          setName = firstCellText;
+        }
+      }
+
+      if (!setName || seenSets.has(setName)) continue;
+      if (/^(?:set\s*name|name|homework\s*sets|problem\s*sets|שם\s*מטלה)$/i.test(setName)) continue;
+
+      const rowText = stripHtmlTags(row.innerHtml);
+      const statusText = rowText.replace(setName, "").trim();
+      if (!statusText) continue;
+
+      results.push(buildSetTask(setName, setHref, statusText, ""));
+    }
   }
 
   return results;

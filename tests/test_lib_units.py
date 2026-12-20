@@ -1037,6 +1037,172 @@ def test_moodle_quiz_locked_and_graded_status():
     assert tasks_by_id["moodle:70999"]["completed"] is True
 
 
+def test_webwork_missing_and_advance_tasks():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "moodle.js",
+            ROOT / "api" / "webwork.js",
+        ],
+        """
+        const nowTs = 1797753600; // 2026-12-20T08:00:00Z
+
+        // 1. Open sets with 2 future dates (reduced credit / answers-will-open) must stay 'open'
+        const wwReducedFuture = parseWebworkDates(
+            "Open, reduced credit starts 25.12.2026 @ 23:59, due 30.12.2026 @ 23:59.",
+            "open",
+            nowTs
+        );
+        const wwAnswersOpen = parseWebworkDates(
+            "פתוח, הגשה עד 25.12.2026 @ 23:59. התשובות ייפתחו ב-26.12.2026 @ 00:00.",
+            "",
+            nowTs
+        );
+        const wwActiveReduced = parseWebworkDates(
+            "Open, reduced credit. Due 18.12.2026 @ 23:59.",
+            "reduced",
+            nowTs
+        );
+
+        // 2. Bootstrap 5 sets with nested <li>, empty <a> icon, empty inner <span> in dir=ltr, and plain not-open item
+        const wwHtmlNested = `
+          <div id="set-list-container">
+            <ul class="list-group">
+              <li class="list-group-item" data-set-status="open">
+                <a href="#"></a>
+                <div dir="ltr"><a href="/webwork2/01040064_2627a/HW05">HW05</a></div>
+                <ul><li>Sub-note</li></ul>
+                <div class="font-sm">Open, reduced credit starts 25.12.2026 @ 23:59, due 30.12.2026 @ 23:59.</div>
+              </li>
+              <li class="list-group-item" data-set-status="not-open">
+                <div dir="ltr"><span class="badge"></span> HW06</div>
+                <div class="font-sm">ייפתח ב-27.12.2026 @ 06:00.</div>
+              </li>
+              <li class="list-group-item" data-set-status="not-open">
+                <div>HW07</div>
+                <div class="font-sm">Will open on 03.01.2027 @ 06:00.</div>
+              </li>
+            </ul>
+          </div>
+        `;
+        const parsedNested = parseWebworkSetsPage(
+            wwHtmlNested,
+            "https://webwork.technion.ac.il/webwork2/01040064_2627a/",
+            { moodle_course_id: 615, course_name: "אלגברה 1מ1 - 01040064" },
+            nowTs
+        );
+
+        // 3. Classic WeBWorK 2 table layout fallback + executeWebworkSync (must not submit WeBWorK <form>)
+        const classicHtml = `
+          <html><body>
+            <form action="/webwork2/01040064_2627a/" method="POST"><input name="displayMode" value="MathJax"/></form>
+            <table>
+              <tr><th>Name</th><th>Status</th></tr>
+              <tr><td><a href="/webwork2/01040064_2627a/HW08">HW08</a></td><td>Open. Due 28.12.2026 @ 23:59.</td></tr>
+              <tr><td>HW09</td><td>ייפתח ב-04.01.2027 @ 06:00.</td></tr>
+            </table>
+          </body></html>
+        `;
+        const mockFetchClassic = async (url, opts = {}) => {
+            const u = String(url);
+            if (u.includes("/mod/url/view.php")) {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => '<div class="urlworkaround"><a href="https://webwork.technion.ac.il/webwork2/01040064_2627a/">WeBWorK</a></div>'
+                };
+            }
+            if (opts.method === "POST") {
+                throw new Error("Should not POST classic WeBWorK options form");
+            }
+            if (u.includes("/grades")) {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => "" };
+            }
+            return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => classicHtml };
+        };
+        const classicSync = await executeWebworkSync({
+            cookies: [],
+            link: {
+                course_id: 615,
+                course_name: "אלגברה 1מ1 - 01040064",
+                url: "https://moodle26.technion.ac.il/mod/url/view.php?id=9001",
+                launch_url: "https://moodle26.technion.ac.il/mod/url/view.php?id=9001"
+            },
+            fetchImpl: mockFetchClassic,
+            nowTs
+        });
+
+        // 4. Unnamed WeBWorK LTI discovery even when course already has Gradescope
+        const mockFetchMoodleWithUnnamedWw = async (url) => {
+            const u = String(url);
+            if (u.endsWith("/my/")) {
+                return { url: u, headers: { getSetCookie: () => [] }, text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk2"}};</script></body>' };
+            }
+            if (u.endsWith("/calendar/export.php")) {
+                return { url: u, headers: { getSetCookie: () => [] }, text: async () => "" };
+            }
+            if (u.includes("core_calendar_get_action_events_by_timesort")) {
+                return { json: async () => ([{ error: false, data: { events: [] } }]) };
+            }
+            if (u.includes("core_course_get_enrolled_courses_by_timeline_classification")) {
+                return { json: async () => ([{ error: false, data: { courses: [{ id: 615, fullname: "אלגברה 1מ1 - 01040064", viewurl: "https://moodle26.technion.ac.il/course/view.php?id=615" }] } }]) };
+            }
+            if (u.includes("/course/view.php?id=615")) {
+                return {
+                    text: async () => `
+                      <ul>
+                        <li class="activity">
+                          <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=88123"><span class="instancename">Gradescope</span></a>
+                        </li>
+                        <li class="activity">
+                          <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=88999"><span class="instancename">שיעורי בית מקוונים</span></a>
+                        </li>
+                      </ul>
+                    `
+                };
+            }
+            if (u.includes("/mod/lti/launch.php?id=88999")) {
+                return {
+                    url: u,
+                    text: async () => '<form id="ltiLaunchForm" action="https://webwork.technion.ac.il/webwork2/01040064_2627a/" method="POST"></form>'
+                };
+            }
+            return { text: async () => "" };
+        };
+        const moodleUnnamedRes = await executeMoodleSync({
+            cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+            moodleUrl: "https://moodle26.technion.ac.il",
+            fetchImpl: mockFetchMoodleWithUnnamedWw,
+            nowTs
+        });
+
+        return { wwReducedFuture, wwAnswersOpen, wwActiveReduced, parsedNested, classicSync, moodleUnnamedRes };
+        """,
+    )
+    assert res["wwReducedFuture"]["open_state"] == "open"
+    assert res["wwReducedFuture"]["due_timestamp"] > res["wwReducedFuture"]["start_timestamp"] or res["wwReducedFuture"]["start_timestamp"] is None
+    assert res["wwAnswersOpen"]["open_state"] == "open"
+    assert res["wwAnswersOpen"]["due_iso"].startswith("2026-12-25")
+    assert res["wwActiveReduced"]["open_state"] == "open"
+
+    assert [s["title"] for s in res["parsedNested"]] == ["HW05", "HW06", "HW07"]
+    assert res["parsedNested"][0]["open_state"] == "open"
+    assert res["parsedNested"][1]["open_state"] == "not_open"
+    assert res["parsedNested"][2]["open_state"] == "not_open"
+
+    assert [s["title"] for s in res["classicSync"]["assignments"]] == ["HW08", "HW09"]
+    assert res["classicSync"]["assignments"][0]["open_state"] == "open"
+    assert res["classicSync"]["assignments"][1]["open_state"] == "not_open"
+
+    assert len(res["moodleUnnamedRes"]["gradescopeLinks"]) == 1
+    assert len(res["moodleUnnamedRes"]["webworkLinks"]) == 1
+    assert "88999" in res["moodleUnnamedRes"]["webworkLinks"][0]["launch_url"]
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
@@ -1050,3 +1216,5 @@ if __name__ == "__main__":
     print("PASS: test_gradescope_parsing_and_sync")
     test_moodle_quiz_locked_and_graded_status()
     print("PASS: test_moodle_quiz_locked_and_graded_status")
+    test_webwork_missing_and_advance_tasks()
+    print("PASS: test_webwork_missing_and_advance_tasks")
