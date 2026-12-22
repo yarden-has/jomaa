@@ -1,6 +1,6 @@
-import { extractCourseKey } from "./_lib/dates.js";
-import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./_lib/cookies.js";
-import { filterExcludedTasks, shouldExcludeTask } from "./_lib/task-filters.js";
+import { extractCourseKey } from "./lib/dates.js";
+import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./lib/cookies.js";
+import { filterExcludedTasks, shouldExcludeTask } from "./lib/task-filters.js";
 import {
   decodeHtmlEntities,
   extractMoodleSesskey,
@@ -10,7 +10,7 @@ import {
   parseMoodleCoursePage,
   parseMoodleSubmissionStatus,
   parseLtiLaunchForm
-} from "./_lib/html-parsers.js";
+} from "./lib/html-parsers.js";
 
 function getMoodleStatusCheckUrl(url, fallbackCmid = "") {
   if (!url) return "";
@@ -530,33 +530,4 @@ export async function executeMoodleSync({
     cookies: cookieJar,
     moodleCalProp: activeCalProp
   };
-}
-
-export default async function moodleHandler(req, res) {
-  if (req.method !== "POST") {
-    res.statusCode = 405;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: "METHOD_NOT_ALLOWED" }));
-    return;
-  }
-
-  try {
-    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
-    const result = await executeMoodleSync({
-      cookies: body.cookies || [],
-      moodleUrl: body.moodleUrl || "https://moodle26.technion.ac.il",
-      includeClosed: body.includeClosed ?? true,
-      email: body.email || "",
-      moodleCalProp: body.moodleCalProp || "",
-      cachedCourses: body.cachedCourses || []
-    });
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify(result));
-  } catch (err) {
-    const status = err?.statusCode || 500;
-    res.statusCode = status;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: err?.message || "MOODLE_SYNC_ERROR" }));
-  }
 }

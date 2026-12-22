@@ -1,6 +1,6 @@
-import { fetchWithCookieJar } from "./_lib/cookies.js";
-import { parseLtiLaunchForm, parseGradescopeCoursePage, resolveRelativeUrl } from "./_lib/html-parsers.js";
-import { filterExcludedTasks } from "./_lib/task-filters.js";
+import { fetchWithCookieJar } from "./lib/cookies.js";
+import { parseLtiLaunchForm, parseGradescopeCoursePage, resolveRelativeUrl } from "./lib/html-parsers.js";
+import { filterExcludedTasks } from "./lib/task-filters.js";
 
 function looksLikeGradescopeCoursePage(html) {
   const s = String(html || "");
@@ -112,36 +112,4 @@ export async function executeGradescopeSync({
     cookies: cookieJar,
     gradescope_url: currentUrl
   };
-}
-
-export default async function gradescopeHandler(req, res) {
-  if (req.method !== "POST") {
-    res.statusCode = 405;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: "METHOD_NOT_ALLOWED" }));
-    return;
-  }
-
-  try {
-    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
-    const { cookies = [], link = null } = body;
-    if (!link) {
-      res.statusCode = 400;
-      res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: "MISSING_LINK" }));
-      return;
-    }
-
-    const result = await executeGradescopeSync({ cookies, link });
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify(result));
-  } catch (err) {
-    res.statusCode = 500;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({
-      error: "GRADESCOPE_SYNC_FAILED",
-      message: err?.message || "Unknown Gradescope sync error"
-    }));
-  }
 }

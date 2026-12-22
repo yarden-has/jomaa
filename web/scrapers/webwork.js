@@ -3,14 +3,14 @@ import {
   extractSetCookies,
   mergeCookieJars,
   fetchWithCookieJar
-} from "./_lib/cookies.js";
-import { filterExcludedTasks } from "./_lib/task-filters.js";
+} from "./lib/cookies.js";
+import { filterExcludedTasks } from "./lib/task-filters.js";
 import {
   parseLtiLaunchForm,
   parseWebworkSetsPage,
   parseWebworkGradesPage,
   mergeWebworkGrades
-} from "./_lib/html-parsers.js";
+} from "./lib/html-parsers.js";
 
 export async function executeWebworkSync({
   cookies = [],
@@ -158,29 +158,4 @@ export async function executeWebworkSync({
     assignments: filterExcludedTasks(sets),
     cookies: cookieJar
   };
-}
-
-export default async function webworkHandler(req, res) {
-  if (req.method !== "POST") {
-    res.statusCode = 405;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: "METHOD_NOT_ALLOWED" }));
-    return;
-  }
-
-  try {
-    const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
-    const result = await executeWebworkSync({
-      cookies: body.cookies || [],
-      link: body.link || {},
-      webworkBaseUrl: body.webworkBaseUrl || "https://webwork.technion.ac.il/webwork2"
-    });
-    res.statusCode = 200;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify(result));
-  } catch (err) {
-    res.statusCode = 500;
-    res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: err?.message || "WEBWORK_SYNC_ERROR" }));
-  }
 }
