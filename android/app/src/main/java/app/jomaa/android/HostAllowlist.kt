@@ -55,6 +55,31 @@ object HostAllowlist {
     }
   }
 
+  fun applyMicrosoftLoginHintUrl(rawUrl: String?, email: String?): String? {
+    if (rawUrl.isNullOrBlank() || email.isNullOrBlank()) return null
+    val cleanEmail = email.trim()
+    if (!cleanEmail.contains("@")) return null
+    val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return null
+    val host = httpUrl.host.lowercase()
+    if (host != "login.microsoftonline.com" && !host.endsWith(".login.microsoftonline.com")) {
+      return null
+    }
+    val path = httpUrl.encodedPath.lowercase()
+    if (!path.contains("/oauth2/authorize") && !path.contains("/oauth2/v2.0/authorize") && !path.contains("/saml2")) {
+      return null
+    }
+    val existingHint = httpUrl.queryParameter("login_hint")
+    val hasPrompt = httpUrl.queryParameter("prompt") != null
+    if (existingHint != null && existingHint.equals(cleanEmail, ignoreCase = true) && !hasPrompt) {
+      return null
+    }
+    val rebuilt = httpUrl.newBuilder()
+      .removeAllQueryParameters("prompt")
+      .setQueryParameter("login_hint", cleanEmail)
+      .build()
+    return rebuilt.toString()
+  }
+
   fun isMoodleAuthenticatedLandingUrl(rawUrl: String?): Boolean {
     if (rawUrl.isNullOrBlank()) return false
     val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return false
@@ -62,6 +87,20 @@ object HostAllowlist {
     if (!httpUrl.host.equals(MOODLE_HOST, ignoreCase = true)) return false
     val path = httpUrl.encodedPath.lowercase()
     return !path.contains("/login/") && !path.contains("/auth/oidc/")
+  }
+
+  fun isGradescopeAuthenticatedDashboardUrl(rawUrl: String?): Boolean {
+    if (rawUrl.isNullOrBlank()) return false
+    val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return false
+    if (httpUrl.scheme != "https") return false
+    val host = httpUrl.host.lowercase()
+    if (host != "www.gradescope.com" && host != "gradescope.com") return false
+    val path = httpUrl.encodedPath.lowercase()
+    return !path.startsWith("/login") &&
+      !path.startsWith("/reset_password") &&
+      !path.startsWith("/saml") &&
+      !path.startsWith("/auth/") &&
+      !path.startsWith("/logout")
   }
 
   fun isSkippableMoodleAuthAssetUrl(rawUrl: String?): Boolean {

@@ -1,6 +1,6 @@
 import { executeMoodleSync } from "./scrapers/moodle.js";
 import { executeWebworkSync } from "./scrapers/webwork.js";
-import { executeGradescopeSync } from "./scrapers/gradescope.js";
+import { executeDirectGradescopeSync } from "./scrapers/gradescope.js";
 import { mergeCookieJars } from "./scrapers/lib/cookies.js";
 import { getDefaultBridge, createNativeFetch } from "./native-bridge.js";
 
@@ -9,6 +9,8 @@ const STORAGE_KEYS = {
   CACHE: "technion_assignments_cache_v1",
   CAL_PROP: "technion_moodle_cal_prop_v1",
   LTI_CACHE: "technion_lti_probe_cache_v1",
+  USER_EMAIL: "technion_user_email_v1",
+  GS_PROMPT_DISMISSED: "technion_gs_prompt_dismissed_v1",
   FILTERS: "technion_filter_prefs_v1",
   THEME: "technion_theme_v1",
   HIDDEN_TASKS: "technion_hidden_tasks_v1"
@@ -19,6 +21,8 @@ let state = {
   assignments: [],
   fetchedAt: null,
   userEmail: "",
+  technionEmail: "",
+  gradescopeConnected: false,
   activeStatusChip: "open_incomplete", // Default: only open tasks without a submission
   selectedCourses: null, // null = all courses selected; Set<string> = specific course_keys selected
   dueFilter: "all",
@@ -660,6 +664,49 @@ function formatSyncError(err) {
   return err?.message || "אירעה שגיאה בעת הסנכרון.";
 }
 
+function setGradescopePromptVisible(visible) {
+  const banner = document.getElementById("gradescopePromptBanner");
+  if (!banner) return;
+  const dismissed = localStorage.getItem(STORAGE_KEYS.GS_PROMPT_DISMISSED) === "1";
+  banner.setAttribute("data-visible", visible && !dismissed ? "true" : "false");
+}
+
+function updateAccountMenuStatus() {
+  const moodleStatus = document.getElementById("moodleAccountStatus");
+  const gsStatus = document.getElementById("gradescopeAccountStatus");
+  const gsBtn = document.getElementById("gradescopeLoginMenuBtn");
+  const hasMoodleCookies = loadJson(STORAGE_KEYS.COOKIES, []).some((c) => c?.name === "MoodleSession");
+
+  if (moodleStatus) {
+    if (hasMoodleCookies || state.fetchedAt) {
+      moodleStatus.textContent = state.userEmail || state.technionEmail || "מחובר";
+      moodleStatus.classList.add("connected");
+    } else {
+      moodleStatus.textContent = "לא מחובר";
+      moodleStatus.classList.remove("connected");
+    }
+  }
+  if (gsStatus) {
+    if (state.gradescopeConnected) {
+      gsStatus.textContent = "מחובר";
+      gsStatus.classList.add("connected");
+    } else {
+      gsStatus.textContent = "לא מחובר";
+      gsStatus.classList.remove("connected");
+    }
+  }
+  if (gsBtn) {
+    gsBtn.textContent = state.gradescopeConnected ? "החלף חשבון" : "התחבר";
+  }
+}
+
+function closeAccountMenu() {
+  const menu = document.getElementById("accountMenu");
+  const btn = document.getElementById("openAuthModalBtn");
+  if (menu) menu.hidden = true;
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
 function setActionButtonsDisabled(disabled) {
   const syncBtn = document.getElementById("syncNowBtn");
   const authBtn = document.getElementById("openAuthModalBtn");
@@ -668,25 +715,62 @@ function setActionButtonsDisabled(disabled) {
 }
 
 async function applyAuthSuccessResult(authRes, { triggerSync = true } = {}) {
+  const provider = authRes.provider === "gradescope" ? "gradescope" : "moodle";
+
+  if (provider === "gradescope") {
+    const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    const baseCookies = authRes.cookiesCleared
+      ? existingCookies.filter((c) => !String(c?.domain || "").toLowerCase().includes("gradescope.com"))
+      : existingCookies;
+    const merged = mergeCookieJars(baseCookies, authRes.cookies || []);
+    saveJson(STORAGE_KEYS.COOKIES, merged);
+    state.gradescopeConnected = true;
+    try {
+      localStorage.removeItem(STORAGE_KEYS.GS_PROMPT_DISMISSED);
+    } catch {
+      // ignore
+    }
+    setGradescopePromptVisible(false);
+    updateAccountMenuStatus();
+
+    if (triggerSync) {
+      await runSync({ allowAuthPrompt: false });
+    }
+    return;
+  }
+
+  if (authRes.userEmail && authRes.userEmail.includes("@")) {
+    state.technionEmail = authRes.userEmail.trim();
+    try {
+      localStorage.setItem(STORAGE_KEYS.USER_EMAIL, state.technionEmail);
+    } catch {
+      // ignore
+    }
+  }
+
   if (authRes.cookiesCleared) {
     saveJson(STORAGE_KEYS.COOKIES, authRes.cookies || []);
     try {
       localStorage.removeItem(STORAGE_KEYS.CAL_PROP);
       localStorage.removeItem(STORAGE_KEYS.LTI_CACHE);
       localStorage.removeItem(STORAGE_KEYS.CACHE);
+      if (!authRes.userEmail) {
+        localStorage.removeItem(STORAGE_KEYS.USER_EMAIL);
+        state.technionEmail = "";
+      }
     } catch {
       // ignore
     }
     state.courses = [];
     state.assignments = [];
     state.fetchedAt = null;
-    state.userEmail = authRes.userLabel || "";
+    state.userEmail = authRes.userLabel || authRes.userEmail || "";
   } else {
     const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
     const merged = mergeCookieJars(existingCookies, authRes.cookies || []);
     saveJson(STORAGE_KEYS.COOKIES, merged);
-    if (authRes.userLabel) {
-      state.userEmail = authRes.userLabel;
+    if (authRes.userLabel || authRes.userEmail) {
+      state.userEmail = authRes.userLabel || authRes.userEmail;
       const cached = loadJson(STORAGE_KEYS.CACHE, null);
       if (cached && typeof cached === "object") {
         saveJson(STORAGE_KEYS.CACHE, { ...cached, userEmail: state.userEmail });
@@ -694,22 +778,30 @@ async function applyAuthSuccessResult(authRes, { triggerSync = true } = {}) {
     }
   }
   updateHeaderStatus();
+  updateAccountMenuStatus();
 
   if (triggerSync) {
     await runSync({ allowAuthPrompt: false, initialSesskey: authRes.sesskey || "" });
   }
 }
 
-async function handleInteractiveAuth({ clearCookies = false, triggerSync = true } = {}) {
+async function handleInteractiveAuth({
+  provider = "moodle",
+  clearCookies = false,
+  silentFirst = false,
+  triggerSync = true
+} = {}) {
   if (state.isAuthenticating || state.isSyncing) return { status: "busy" };
+  closeAccountMenu();
   state.isAuthenticating = true;
   setActionButtonsDisabled(true);
   const bridge = getDefaultBridge();
   setErrorBanner(false);
 
+  const emailHint = state.technionEmail || (state.userEmail.includes("@") ? state.userEmail : "");
   let authRes;
   try {
-    authRes = await bridge.openAuth({ clearCookies });
+    authRes = await bridge.openAuth({ provider, clearCookies, silentFirst, emailHint });
   } finally {
     state.isAuthenticating = false;
     setActionButtonsDisabled(false);
@@ -720,7 +812,7 @@ async function handleInteractiveAuth({ clearCookies = false, triggerSync = true 
   }
 
   if (authRes.status !== "success") {
-    setErrorBanner(true, authRes.error || "אירעה שגיאה בהתחברות לטכניון.");
+    setErrorBanner(true, authRes.error || "אירעה שגיאה בהתחברות.");
     return { status: "error" };
   }
 
@@ -801,26 +893,60 @@ async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
     return { tasks, failedCount, failures, cookies: collectedCookies };
   };
 
-  let overlappedExternalPromise = null;
+  const syncDirectGradescope = async (moodleCoursesList, cookieSnapshot) => {
+    try {
+      const res = await executeDirectGradescopeSync({
+        cookies: cookieSnapshot,
+        moodleCourses: moodleCoursesList,
+        fetchImpl
+      });
+      return {
+        ok: true,
+        authRequired: Boolean(res.authRequired),
+        tasks: (res.assignments || []).filter((t) => !isExcludedClientTask(t)),
+        courses: Array.isArray(res.courses) ? res.courses : [],
+        cookies: Array.isArray(res.cookies) ? res.cookies : [],
+        reason: ""
+      };
+    } catch (err) {
+      const code = err?.code ? String(err.code) : "";
+      const msg = err?.message ? String(err.message) : "";
+      const reason = code && msg && !msg.includes(code)
+        ? `${code}: ${msg}`
+        : (code || msg || "UNKNOWN");
+      const cachedGsTasks = previousAssignments.filter((t) => t.source === "Gradescope" && !isExcludedClientTask(t));
+      return {
+        ok: false,
+        authRequired: false,
+        tasks: cachedGsTasks,
+        courses: [],
+        cookies: [],
+        reason
+      };
+    }
+  };
+
+  let overlappedWwPromise = null;
+  let overlappedGsPromise = null;
 
   try {
     setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
     const moodleData = await executeMoodleSync({
       cookies,
       includeClosed: true,
-      email: state.userEmail.includes("@") ? state.userEmail : "",
+      email: state.technionEmail || (state.userEmail.includes("@") ? state.userEmail : ""),
       moodleCalProp,
       cachedCourses: state.courses,
       cachedAssignments: previousAssignments,
       ltiProbeCache,
       initialSesskey,
-      onExternalLinksReady: ({ webworkLinks: readyWw, gradescopeLinks: readyGs, cookies: readyCookies }) => {
-        if ((readyWw?.length || 0) > 0 || (readyGs?.length || 0) > 0) {
-          overlappedExternalPromise = Promise.all([
-            syncExternalLinks(executeWebworkSync, readyWw || [], "WeBWorK", readyCookies || cookies),
-            syncExternalLinks(executeGradescopeSync, readyGs || [], "Gradescope", readyCookies || cookies)
-          ]);
+      discoverGradescopeLti: false,
+      onExternalLinksReady: ({ courses: readyCourses, webworkLinks: readyWw, cookies: readyCookies }) => {
+        const snapshot = readyCookies || cookies;
+        if ((readyWw?.length || 0) > 0) {
+          overlappedWwPromise = syncExternalLinks(executeWebworkSync, readyWw, "WeBWorK", snapshot);
         }
+        overlappedGsPromise = syncDirectGradescope(readyCourses || state.courses, snapshot);
       },
       fetchImpl
     });
@@ -851,7 +977,6 @@ async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
 
     const hadCachedTasks = previousAssignments.length > 0;
     const wwLinks = moodleData.webworkLinks || [];
-    const gsLinks = moodleData.gradescopeLinks || [];
 
     if (!hadCachedTasks) {
       state.assignments = [...moodleTasks];
@@ -859,38 +984,55 @@ async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
       renderDashboard();
     }
 
-    let partialWarning = "";
-    if (wwLinks.length > 0 || gsLinks.length > 0) {
-      const sourcesLabel = [
-        wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
-        gsLinks.length > 0 ? `Gradescope (${gsLinks.length})` : ""
-      ].filter(Boolean).join(" ו-");
-      setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
+    const externalLabels = [
+      wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
+      "Gradescope"
+    ].filter(Boolean).join(" ו-");
+    setSyncBanner(true, `טוען מטלות וציונים מ-${externalLabels}...`);
 
-      const [wwRes, gsRes] = await (
-        overlappedExternalPromise ||
-        Promise.all([
-          syncExternalLinks(executeWebworkSync, wwLinks, "WeBWorK", cookies),
-          syncExternalLinks(executeGradescopeSync, gsLinks, "Gradescope", cookies)
-        ])
-      );
-      cookies = mergeCookieJars(cookies, [...(wwRes.cookies || []), ...(gsRes.cookies || [])]);
-      saveJson(STORAGE_KEYS.COOKIES, cookies);
-      state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
-      const failedParts = [];
-      if (wwRes.failedCount > 0) {
-        const detail = wwRes.failures[0] ? ` (${wwRes.failures[0]})` : "";
-        failedParts.push(`WeBWorK${detail}`);
+    const [wwRes, gsRes] = await Promise.all([
+      overlappedWwPromise || (wwLinks.length > 0
+        ? syncExternalLinks(executeWebworkSync, wwLinks, "WeBWorK", cookies)
+        : Promise.resolve({ tasks: [], failedCount: 0, failures: [], cookies: [] })),
+      overlappedGsPromise || syncDirectGradescope(state.courses, cookies)
+    ]);
+
+    cookies = mergeCookieJars(cookies, [...(wwRes.cookies || []), ...(gsRes.cookies || [])]);
+    saveJson(STORAGE_KEYS.COOKIES, cookies);
+
+    if (gsRes.authRequired) {
+      state.gradescopeConnected = false;
+      setGradescopePromptVisible(true);
+    } else if (gsRes.ok) {
+      state.gradescopeConnected = true;
+      setGradescopePromptVisible(false);
+    }
+
+    // Add any standalone current-term Gradescope courses not already in Moodle courses
+    if (Array.isArray(gsRes.courses) && gsRes.courses.length > 0) {
+      const existingKeys = new Set(state.courses.map((c) => String(c.course_key || c.id)));
+      for (const gc of gsRes.courses) {
+        if (!existingKeys.has(String(gc.course_key))) {
+          existingKeys.add(String(gc.course_key));
+          state.courses.push(gc);
+        }
       }
-      if (gsRes.failedCount > 0) {
-        const detail = gsRes.failures[0] ? ` (${gsRes.failures[0]})` : "";
-        failedParts.push(`Gradescope${detail}`);
-      }
-      if (failedParts.length > 0) {
-        partialWarning = `שגיאה בסנכרון ${failedParts.join(" | ")} — מוצגים נתונים שמורים.`;
-      }
-    } else {
-      state.assignments = [...moodleTasks];
+    }
+
+    state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
+
+    let partialWarning = "";
+    const failedParts = [];
+    if (wwRes.failedCount > 0) {
+      const detail = wwRes.failures[0] ? ` (${wwRes.failures[0]})` : "";
+      failedParts.push(`WeBWorK${detail}`);
+    }
+    if (!gsRes.ok && !gsRes.authRequired) {
+      const detail = gsRes.reason ? ` (${gsRes.reason})` : "";
+      failedParts.push(`Gradescope${detail}`);
+    }
+    if (failedParts.length > 0) {
+      partialWarning = `שגיאה בסנכרון ${failedParts.join(" | ")} — מוצגים נתונים שמורים.`;
     }
 
     state.fetchedAt = new Date().toISOString();
@@ -898,10 +1040,12 @@ async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
       courses: state.courses,
       assignments: state.assignments,
       fetchedAt: state.fetchedAt,
-      userEmail: state.userEmail
+      userEmail: state.userEmail,
+      gradescopeConnected: state.gradescopeConnected
     });
 
     updateHeaderStatus();
+    updateAccountMenuStatus();
     applyCoursePrefsToSelection();
     renderDashboard();
     if (partialWarning) {
@@ -924,7 +1068,7 @@ async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
   }
 
   if (shouldTriggerInteractiveAuth) {
-    await handleInteractiveAuth({ triggerSync: true });
+    await handleInteractiveAuth({ provider: "moodle", silentFirst: true, triggerSync: true });
   }
 }
 
@@ -944,6 +1088,12 @@ function updateHeaderStatus() {
 // --- Android Back Button Hook ---
 
 window.__handleAndroidBack = () => {
+  const accountMenu = document.getElementById("accountMenu");
+  if (accountMenu && !accountMenu.hidden) {
+    closeAccountMenu();
+    return true;
+  }
+
   const courseFilterMenu = document.getElementById("courseFilterMenu");
   const courseFilterBtn = document.getElementById("courseFilterBtn");
   if (courseFilterMenu && !courseFilterMenu.hidden) {
@@ -968,8 +1118,46 @@ window.__handleAndroidBack = () => {
 function bindEvents() {
   document.getElementById("syncNowBtn").addEventListener("click", () => runSync());
   document.getElementById("themeToggleBtn").addEventListener("click", () => toggleTheme());
-  document.getElementById("openAuthModalBtn").addEventListener("click", () => {
-    handleInteractiveAuth({ triggerSync: true });
+
+  const accountBtn = document.getElementById("openAuthModalBtn");
+  const accountMenu = document.getElementById("accountMenu");
+  const accountMenuWrap = document.getElementById("accountMenuWrap");
+  if (accountBtn && accountMenu) {
+    accountBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const willOpen = accountMenu.hidden;
+      if (willOpen) updateAccountMenuStatus();
+      accountMenu.hidden = !willOpen;
+      accountBtn.setAttribute("aria-expanded", String(willOpen));
+    });
+    document.addEventListener("click", (ev) => {
+      if (accountMenuWrap && !accountMenuWrap.contains(ev.target)) {
+        closeAccountMenu();
+      }
+    });
+  }
+
+  document.getElementById("moodleLoginMenuBtn")?.addEventListener("click", () => {
+    handleInteractiveAuth({ provider: "moodle", silentFirst: false, triggerSync: true });
+  });
+  document.getElementById("gradescopeLoginMenuBtn")?.addEventListener("click", () => {
+    handleInteractiveAuth({ provider: "gradescope", triggerSync: true });
+  });
+  document.getElementById("connectGradescopeBannerBtn")?.addEventListener("click", () => {
+    try {
+      localStorage.removeItem(STORAGE_KEYS.GS_PROMPT_DISMISSED);
+    } catch {
+      // ignore
+    }
+    handleInteractiveAuth({ provider: "gradescope", triggerSync: true });
+  });
+  document.getElementById("dismissGradescopeBannerBtn")?.addEventListener("click", () => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.GS_PROMPT_DISMISSED, "1");
+    } catch {
+      // ignore
+    }
+    setGradescopePromptVisible(false);
   });
 
   // Status filter chips
@@ -1230,16 +1418,19 @@ function initApp() {
   restoreFilterPrefs();
   bindEvents();
 
+  state.technionEmail = localStorage.getItem(STORAGE_KEYS.USER_EMAIL) || "";
   const cached = loadJson(STORAGE_KEYS.CACHE, null);
   if (cached && Array.isArray(cached.assignments) && cached.assignments.length > 0) {
     state.courses = cached.courses || [];
     state.assignments = cached.assignments.filter(t => !isExcludedClientTask(t));
     state.fetchedAt = cached.fetchedAt || null;
     state.userEmail = cached.userEmail || "";
+    state.gradescopeConnected = Boolean(cached.gradescopeConnected);
     updateHeaderStatus();
     applyCoursePrefsToSelection();
     renderDashboard();
   }
+  updateAccountMenuStatus();
 
   const bridge = getDefaultBridge();
   if (typeof bridge.consumePendingAuth === "function") {

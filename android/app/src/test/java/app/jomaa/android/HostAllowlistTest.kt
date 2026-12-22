@@ -79,4 +79,34 @@ class HostAllowlistTest {
     assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/lib/requirejs.php/1/core.js"))
     assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://login.microsoftonline.com/assets/logo.png"))
   }
+
+  @Test
+  fun microsoftLoginHintStripsPromptAndAppendsEmail() {
+    val rewritten = HostAllowlist.applyMicrosoftLoginHintUrl(
+      "https://login.microsoftonline.com/tenant/oauth2/authorize?client_id=1&prompt=select_account",
+      "student@campus.technion.ac.il"
+    )
+    assertTrue(rewritten != null && rewritten.contains("login_hint=student%40campus.technion.ac.il"))
+    assertFalse(rewritten!!.contains("prompt="))
+    // Already hinted without prompt -> null (no redirect loop)
+    assertTrue(HostAllowlist.applyMicrosoftLoginHintUrl(rewritten, "student@campus.technion.ac.il") == null)
+    // Non-email display name -> null
+    assertTrue(
+      HostAllowlist.applyMicrosoftLoginHintUrl(
+        "https://login.microsoftonline.com/tenant/oauth2/authorize?client_id=1",
+        "Yarden Cohen"
+      ) == null
+    )
+  }
+
+  @Test
+  fun gradescopeDashboardLandingCheckExcludesLoginAndAuthPaths() {
+    assertTrue(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://www.gradescope.com/"))
+    assertTrue(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://www.gradescope.com/account"))
+    assertTrue(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://gradescope.com/courses/1435821"))
+    assertFalse(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://www.gradescope.com/login"))
+    assertFalse(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://www.gradescope.com/reset_password"))
+    assertFalse(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://www.gradescope.com/saml"))
+    assertFalse(HostAllowlist.isGradescopeAuthenticatedDashboardUrl("https://gradescope.com.evil.com/"))
+  }
 }

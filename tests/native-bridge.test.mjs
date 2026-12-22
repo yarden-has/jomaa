@@ -130,22 +130,34 @@ test("openAuth resolves success, cancelled, and error results and ignores malfor
   const { transport, sent } = createFakeTransport();
   const bridge = createNativeBridge({ transport });
 
-  const pSuccess = bridge.openAuth({ clearCookies: true });
+  const pSuccess = bridge.openAuth({
+    clearCookies: true,
+    provider: "gradescope",
+    silentFirst: true,
+    emailHint: "student@campus.technion.ac.il"
+  });
   assert.equal(sent[0].type, "open_auth");
   assert.equal(sent[0].clearCookies, true);
+  assert.equal(sent[0].provider, "gradescope");
+  assert.equal(sent[0].silentFirst, true);
+  assert.equal(sent[0].emailHint, "student@campus.technion.ac.il");
   transport.emitFromNative("not-valid-json{{{");
   transport.emitFromNative({
     type: "auth_result",
     id: sent[0].id,
     status: "success",
+    provider: "gradescope",
     cookies: [{ name: "MoodleSession", value: "v1", domain: "moodle26.technion.ac.il", path: "/" }],
     userLabel: "Yarden",
+    userEmail: "student@campus.technion.ac.il",
     cookiesCleared: true,
     sesskey: "sk_from_auth"
   });
   const res1 = await pSuccess;
   assert.equal(res1.status, "success");
+  assert.equal(res1.provider, "gradescope");
   assert.equal(res1.userLabel, "Yarden");
+  assert.equal(res1.userEmail, "student@campus.technion.ac.il");
   assert.equal(res1.cookies.length, 1);
   assert.equal(res1.cookiesCleared, true);
   assert.equal(res1.sesskey, "sk_from_auth");

@@ -53,13 +53,41 @@
           <span class="btn-label-desktop" id="themeToggleLabel">בהיר</span>
         </button>
 
-        <button type="button" class="btn btn-ghost btn-icon-mobile" id="openAuthModalBtn" aria-label="התחברות לחשבון" title="התחברות לחשבון">
-          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
-            <circle cx="12" cy="7" r="4" />
-          </svg>
-          <span class="btn-label-desktop">התחברות</span>
-        </button>
+        <div class="account-menu-wrap" id="accountMenuWrap">
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon-mobile"
+            id="openAuthModalBtn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-label="חשבונות והתחברות"
+            title="חשבונות והתחברות"
+          >
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span class="btn-label-desktop">התחברות</span>
+          </button>
+
+          <div class="account-popover" id="accountMenu" hidden role="menu" aria-label="חיבור חשבונות">
+            <div class="account-popover-item">
+              <div class="account-popover-meta">
+                <span class="account-popover-title">Moodle (הטכניון)</span>
+                <span class="account-popover-status" id="moodleAccountStatus">לא מחובר</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="moodleLoginMenuBtn" role="menuitem">התחבר</button>
+            </div>
+            <div class="account-popover-divider" aria-hidden="true"></div>
+            <div class="account-popover-item">
+              <div class="account-popover-meta">
+                <span class="account-popover-title">Gradescope</span>
+                <span class="account-popover-status" id="gradescopeAccountStatus">לא מחובר</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="gradescopeLoginMenuBtn" role="menuitem">התחבר</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
   </header>
@@ -147,6 +175,17 @@
     </div>
 
     <div class="error-banner" id="errorBanner" data-visible="false" role="alert"></div>
+
+    <div class="gs-prompt-banner" id="gradescopePromptBanner" data-visible="false" role="region" aria-label="התחברות ל-Gradescope">
+      <div class="gs-prompt-text">
+        <span class="source-tag source-gs">Gradescope</span>
+        <span>חבר את חשבון Gradescope שלך ישירות כדי להציג מטלות מ-Gradescope בתוך הקורסים.</span>
+      </div>
+      <div class="gs-prompt-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="connectGradescopeBannerBtn">התחבר ל-Gradescope</button>
+        <button type="button" class="btn btn-ghost btn-sm gs-dismiss-btn" id="dismissGradescopeBannerBtn" aria-label="התעלם">התעלם</button>
+      </div>
+    </div>
 
     <!-- Course Boards Stack -->
     <div class="courses-stack" id="coursesContainer">

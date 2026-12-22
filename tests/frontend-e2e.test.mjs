@@ -82,12 +82,23 @@ function buildMockBridgeScript(config = {}) {
         },
         async openAuth(opts = {}) {
           state.authCalls.push(opts);
+          if (opts.provider === "gradescope") {
+            state.gsAuthenticated = true;
+            return {
+              status: "success",
+              provider: "gradescope",
+              cookies: [{ name: "signed_token", value: "gs_tok_1", domain: "gradescope.com", path: "/" }],
+              userLabel: "",
+              cookiesCleared: false
+            };
+          }
           if (state.mode === "cancel_auth") {
-            return { status: "cancelled", cookies: [], userLabel: "" };
+            return { status: "cancelled", provider: "moodle", cookies: [], userLabel: "" };
           }
           if (state.mode === "stay_expired") {
             return {
               status: "success",
+              provider: "moodle",
               cookies: [{ name: "MoodleSession", value: "still_bad", domain: "moodle26.technion.ac.il", path: "/" }],
               userLabel: "Yarden"
             };
@@ -96,16 +107,20 @@ function buildMockBridgeScript(config = {}) {
             state.mode = "authenticated_second_user";
             return {
               status: "success",
+              provider: "moodle",
               cookies: [{ name: "MoodleSession", value: "user2_sess", domain: "moodle26.technion.ac.il", path: "/" }],
               userLabel: "Second Student",
+              userEmail: "second@campus.technion.ac.il",
               cookiesCleared: true
             };
           }
           state.mode = "authenticated";
           return {
             status: "success",
+            provider: "moodle",
             cookies: [{ name: "MoodleSession", value: "valid_sess", domain: "moodle26.technion.ac.il", path: "/" }],
             userLabel: "Yarden Cohen",
+            userEmail: "yarden@campus.technion.ac.il",
             cookiesCleared: false
           };
         },
@@ -282,11 +297,32 @@ function buildMockBridgeScript(config = {}) {
             return { ok: true, status: 200, url: u, headers: [], body: "" };
           }
 
-          if (u.includes("/mod/lti/launch.php?id=88123")) {
+          if (u === "https://www.gradescope.com/") {
+            if (!state.gsAuthenticated && !cookieHdr.includes("signed_token=gs_tok_1")) {
+              return {
+                ok: true,
+                status: 200,
+                url: "https://www.gradescope.com/login",
+                headers: [],
+                body: '<form action="/login"><input name="session[email]" /></form>'
+              };
+            }
             return {
               ok: true,
               status: 200,
-              url: "https://www.gradescope.com/courses/777111",
+              url: u,
+              headers: [],
+              body: '<h2 class="courseList--term">Winter 2026</h2><div class="courseList--coursesForTerm">'
+                + '<a class="courseBox" href="/courses/777111"><h3 class="courseBox--shortname">104064</h3><div class="courseBox--name">Algebra 1m</div></a>'
+                + '</div>'
+            };
+          }
+
+          if (u === "https://www.gradescope.com/courses/777111") {
+            return {
+              ok: true,
+              status: 200,
+              url: u,
               headers: [],
               body: '<table id="assignments-student-table"><tbody>'
                 + '<tr role="row"><th class="table--primaryLink"><a href="/courses/777111/assignments/1001">GS-HW1</a></th><td class="submissionStatus">No Submission</td><td><div class="submissionTimeChart"><time class="submissionTimeChart--dueDate" datetime="' + new Date(dueIn10d * 1000).toISOString() + '"></time></div></td></tr>'
@@ -324,7 +360,7 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
     const emptySub = await page.locator(".empty-state-sub").innerText();
     assert.ok(emptySub.includes("במכשיר שלך בלבד"), `Unexpected empty subtext: ${emptySub}`);
 
-    // 2. Sync when expired -> triggers openAuth once -> loads Moodle + WeBWorK + Gradescope
+    // 2. Sync when expired -> triggers openAuth once (with silentFirst: true) -> loads Moodle + WeBWorK, shows slim Gradescope prompt
     await page.click("#syncNowBtn");
     try {
       await page.waitForSelector('.course-card[data-course-key="01040012"]', { timeout: 5000 });
@@ -337,10 +373,21 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
       }));
       throw new Error(`Sync timed out. pageErrors=${JSON.stringify(pageErrors)} diag=${JSON.stringify(diag)}`);
     }
+
+    // Gradescope not yet connected -> slim prompt banner visible, NO error banner
+    assert.equal(await page.locator("#errorBanner").getAttribute("data-visible"), "false");
+    assert.equal(await page.locator("#gradescopePromptBanner").getAttribute("data-visible"), "true");
+
+    // Connect Gradescope directly from the slim prompt banner -> loads GS-HW1 inside Moodle course 01040064 & hides banner
+    await page.click("#connectGradescopeBannerBtn");
     await page.waitForSelector('.course-card[data-course-key="01040064"]', { timeout: 5000 });
+    assert.equal(await page.locator("#gradescopePromptBanner").getAttribute("data-visible"), "false");
 
     const testStateAfterSync = await page.evaluate(() => window.__TEST_STATE__);
-    assert.equal(testStateAfterSync.authCalls.length, 1);
+    assert.equal(testStateAfterSync.authCalls.length, 2);
+    assert.equal(testStateAfterSync.authCalls[0].silentFirst, true);
+    assert.equal(testStateAfterSync.authCalls[1].provider, "gradescope");
+    assert.equal(testStateAfterSync.authCalls[1].emailHint, "yarden@campus.technion.ac.il");
     assert.equal(await page.evaluate(() => window.__xss || 0), 0);
 
     // Header updated with userLabel from AuthActivity
@@ -461,12 +508,18 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
     assert.ok(wwBannerText.includes("WeBWorK"), `Expected failing source name in error banner, got: ${wwBannerText}`);
     assert.ok(wwBannerText.includes("TIMEOUT"), `Expected error code in error banner, got: ${wwBannerText}`);
 
-    // 10c. Switch Account (cookiesCleared: true) replaces old cookies & clears stale user cache (Important #5)
+    // 10c. Account menu popover opens, closes via Android Back, and Switch Account (cookiesCleared: true) clears old session
+    await page.click("#openAuthModalBtn");
+    assert.equal(await page.locator("#accountMenu").isHidden(), false);
+    assert.equal(await page.evaluate(() => window.__handleAndroidBack()), true);
+    assert.equal(await page.locator("#accountMenu").isHidden(), true);
+
     await page.evaluate(() => {
       window.__TEST_STATE__.mode = "switch_account";
       window.__TEST_STATE__.authCalls.length = 0;
     });
     await page.click("#openAuthModalBtn");
+    await page.click("#moodleLoginMenuBtn");
     await page.waitForFunction(() => document.getElementById("userStatusText")?.textContent?.includes("Second Student"));
     const storedCookiesAfterSwitch = await page.evaluate(() => JSON.parse(localStorage.getItem("technion_session_cookies_v1") || "[]"));
     assert.ok(storedCookiesAfterSwitch.every((c) => c.value !== "valid_sess"), "Old session cookie must not remain after switch account");

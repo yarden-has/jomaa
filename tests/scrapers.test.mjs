@@ -27,7 +27,12 @@ import {
 } from "../web/scrapers/lib/html-parsers.js";
 import { executeMoodleSync } from "../web/scrapers/moodle.js";
 import { executeWebworkSync } from "../web/scrapers/webwork.js";
-import { executeGradescopeSync } from "../web/scrapers/gradescope.js";
+import {
+  executeGradescopeSync,
+  executeDirectGradescopeSync,
+  matchGradescopeCourseToMoodle
+} from "../web/scrapers/gradescope.js";
+import { parseGradescopeDashboardPage } from "../web/scrapers/lib/html-parsers.js";
 
 test("dates and cookies parsing", () => {
   const nowTs = 1794000000; // 2026-11-06
@@ -1307,4 +1312,109 @@ test("faster sync Task 4 & Task 5: caches LTI probes (7-day TTL) and fires onExt
   assert.equal(res.ltiProbeCache["8003"].kind, "gradescope");
   assert.equal(eventsOrder[0], "external_ready:ww=1:gs=1");
   assert.equal(eventsOrder[1], "phase4_status_check");
+});
+
+test("direct Gradescope dashboard parsing, 6-to-8-digit Technion course matching, and direct sync", async () => {
+  const nowTs = 1794000000;
+  const dashboardHtml = `
+    <html>
+      <body>
+        <h1 class="pageHeading">Your Courses</h1>
+        <h2 class="courseList--term">Winter 2026</h2>
+        <div class="courseList--coursesForTerm">
+          <a class="courseBox" href="/courses/1435821">
+            <h3 class="courseBox--shortname">234114</h3>
+            <div class="courseBox--name">Intro to CS</div>
+          </a>
+          <a class="courseBox" href="/courses/1435999">
+            <h3 class="courseBox--shortname">01040064</h3>
+            <div class="courseBox--name">Algebra 1m</div>
+          </a>
+          <a class="courseBox courseBox-new" href="/courses/new">Add a course</a>
+        </div>
+        <h2 class="courseList--term">Spring 2025</h2>
+        <div class="courseList--coursesForTerm">
+          <a class="courseBox" href="/courses/1110001">
+            <h3 class="courseBox--shortname">234124</h3>
+            <div class="courseBox--name">Old Semester Course</div>
+          </a>
+        </div>
+      </body>
+    </html>
+  `;
+
+  const parsedCourses = parseGradescopeDashboardPage(dashboardHtml, "https://www.gradescope.com/");
+  assert.equal(parsedCourses.length, 3);
+  assert.equal(parsedCourses[0].courseId, "1435821");
+  assert.equal(parsedCourses[0].shortName, "234114");
+  assert.equal(parsedCourses[0].term, "Winter 2026");
+
+  const moodleCourses = [
+    { id: 757, course_key: "02340114", fullname: "מבוא למדעי המחשב ח' - 02340114" },
+    { id: 615, course_key: "01040064", fullname: "אלגברה 1מ1 - 01040064" }
+  ];
+
+  // 6-digit Technion code 234114 must match 8-digit Moodle course 02340114
+  const matchedCs = matchGradescopeCourseToMoodle(parsedCourses[0], moodleCourses);
+  assert.equal(matchedCs.course_key, "02340114");
+  assert.equal(matchedCs.course_name, "מבוא למדעי המחשב ח' - 02340114");
+  assert.equal(matchedCs.course_id, 757);
+
+  // Unauthenticated redirect -> authRequired: true
+  const unauthRes = await executeDirectGradescopeSync({
+    cookies: [],
+    moodleCourses,
+    fetchImpl: async () => ({
+      status: 200,
+      url: "https://www.gradescope.com/login",
+      headers: { get: () => null, getSetCookie: () => [] },
+      text: async () => '<form action="/login"><input name="session[email]" /></form>'
+    }),
+    nowTs
+  });
+  assert.equal(unauthRes.authRequired, true);
+  assert.deepEqual(unauthRes.assignments, []);
+
+  // Authenticated direct sync scrapes latest term courses only (skipping Spring 2025 unmatched course)
+  const fetchedCourseIds = [];
+  const authRes = await executeDirectGradescopeSync({
+    cookies: [{ name: "signed_token", value: "tok1", domain: "gradescope.com", path: "/" }],
+    moodleCourses,
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u === "https://www.gradescope.com/") {
+        return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => dashboardHtml };
+      }
+      const m = u.match(/\/courses\/(\d+)$/);
+      if (m) {
+        fetchedCourseIds.push(m[1]);
+        return {
+          status: 200,
+          url: u,
+          headers: { get: () => null, getSetCookie: () => [] },
+          text: async () => `
+            <table id="assignments-student-table">
+              <tbody>
+                <tr role="row">
+                  <th class="table--primaryLink"><a href="/courses/${m[1]}/assignments/501">HW1</a></th>
+                  <td class="submissionStatus">No Submission</td>
+                  <td><div class="submissionTimeChart"><time class="submissionTimeChart--dueDate" datetime="2026-11-18T23:59:00+02:00"></time></div></td>
+                </tr>
+              </tbody>
+            </table>
+          `
+        };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+    nowTs
+  });
+
+  assert.equal(authRes.authRequired, false);
+  assert.deepEqual(fetchedCourseIds.sort(), ["1435821", "1435999"]);
+  assert.equal(authRes.assignments.length, 2);
+  const csTask = authRes.assignments.find((t) => t.gradescope_course_id === "1435821");
+  assert.equal(csTask.course_key, "02340114");
+  assert.equal(csTask.course_name, "מבוא למדעי המחשב ח' - 02340114");
+  assert.equal(csTask.launch_url, "https://www.gradescope.com/courses/1435821/assignments/501");
 });

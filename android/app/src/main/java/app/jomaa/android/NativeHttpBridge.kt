@@ -12,8 +12,16 @@ import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
+data class OpenAuthOptions(
+  val requestId: String,
+  val provider: String = AuthActivity.PROVIDER_MOODLE,
+  val clearCookies: Boolean = false,
+  val silentFirst: Boolean = false,
+  val emailHint: String = ""
+)
+
 class NativeHttpBridge(
-  private val onOpenAuth: (requestId: String, clearCookies: Boolean) -> Unit,
+  private val onOpenAuth: (OpenAuthOptions) -> Unit,
   private val onConsumePendingAuth: (requestId: String) -> Unit,
   private val onSetTheme: (theme: String) -> Unit
 ) : WebViewCompat.WebMessageListener {
@@ -66,8 +74,20 @@ class NativeHttpBridge(
       "open_auth" -> {
         val id = payload.optString("id")
         if (id.isNotEmpty()) {
-          val clearCookies = payload.optBoolean("clearCookies", false)
-          onOpenAuth(id, clearCookies)
+          val provider = if (payload.optString("provider") == AuthActivity.PROVIDER_GRADESCOPE) {
+            AuthActivity.PROVIDER_GRADESCOPE
+          } else {
+            AuthActivity.PROVIDER_MOODLE
+          }
+          onOpenAuth(
+            OpenAuthOptions(
+              requestId = id,
+              provider = provider,
+              clearCookies = payload.optBoolean("clearCookies", false),
+              silentFirst = payload.optBoolean("silentFirst", false),
+              emailHint = payload.optString("emailHint", "")
+            )
+          )
         }
       }
       "consume_pending_auth" -> {
@@ -136,8 +156,10 @@ class NativeHttpBridge(
   fun deliverAuthResult(
     id: String,
     status: String,
+    provider: String = AuthActivity.PROVIDER_MOODLE,
     cookiesJson: String? = null,
     userLabel: String = "",
+    userEmail: String = "",
     cookiesCleared: Boolean = false,
     sesskey: String = "",
     error: String = ""
@@ -153,8 +175,10 @@ class NativeHttpBridge(
       .put("type", "auth_result")
       .put("id", id)
       .put("status", status)
+      .put("provider", provider)
       .put("cookies", cookiesArray)
       .put("userLabel", userLabel)
+      .put("userEmail", userEmail)
       .put("cookiesCleared", cookiesCleared)
       .put("sesskey", sesskey)
       .put("error", error)

@@ -103,8 +103,10 @@ export function createNativeBridge(options = {}) {
       pendingAuth.delete(msg.id);
       entry.resolve({
         status: msg.status || "error",
+        provider: msg.provider === "gradescope" ? "gradescope" : "moodle",
         cookies: Array.isArray(msg.cookies) ? msg.cookies : [],
         userLabel: typeof msg.userLabel === "string" ? msg.userLabel : "",
+        userEmail: typeof msg.userEmail === "string" ? msg.userEmail : "",
         cookiesCleared: Boolean(msg.cookiesCleared),
         sesskey: typeof msg.sesskey === "string" ? msg.sesskey : "",
         error: typeof msg.error === "string" ? msg.error : ""
@@ -162,12 +164,19 @@ export function createNativeBridge(options = {}) {
     });
   }
 
-  function openAuth({ clearCookies = false } = {}) {
+  function openAuth({
+    clearCookies = false,
+    provider = "moodle",
+    silentFirst = false,
+    emailHint = ""
+  } = {}) {
     if (!isNativeAvailable()) {
       return Promise.resolve({
         status: "error",
+        provider,
         cookies: [],
         userLabel: "",
+        userEmail: "",
         error: "שירות ההתחברות של Android אינו זמין."
       });
     }
@@ -180,15 +189,20 @@ export function createNativeBridge(options = {}) {
           JSON.stringify({
             type: "open_auth",
             id,
-            clearCookies: Boolean(clearCookies)
+            provider: provider === "gradescope" ? "gradescope" : "moodle",
+            clearCookies: Boolean(clearCookies),
+            silentFirst: Boolean(silentFirst),
+            emailHint: String(emailHint || "").trim()
           })
         );
       } catch (err) {
         pendingAuth.delete(id);
         resolve({
           status: "error",
+          provider,
           cookies: [],
           userLabel: "",
+          userEmail: "",
           error: err?.message || "שגיאה בפתיחת חלון ההתחברות."
         });
       }

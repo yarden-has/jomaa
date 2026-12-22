@@ -227,6 +227,7 @@ export async function executeMoodleSync({
   cachedAssignments = [],
   ltiProbeCache = {},
   initialSesskey = "",
+  discoverGradescopeLti = true,
   onExternalLinksReady = null,
   fetchImpl = globalThis.fetch,
   nowTs = Math.floor(Date.now() / 1000)
@@ -526,7 +527,7 @@ export async function executeMoodleSync({
   const coursesWithWw = new Set(webworkLinks.map(l => String(l.course_id || l.course_key || "")));
   const probeTasks = [];
   for (const [cKey, candidates] of ltiCandidatesByCourse.entries()) {
-    const needsGs = !coursesWithGs.has(cKey);
+    const needsGs = discoverGradescopeLti && !coursesWithGs.has(cKey);
     const needsWw = !coursesWithWw.has(cKey);
     if ((!needsGs && !needsWw) || !candidates.length) continue;
     probeTasks.push(async () => {
@@ -593,12 +594,13 @@ export async function executeMoodleSync({
   }
 
   const finalWebworkLinks = dedupeToolLinksByCourse(webworkLinks);
-  const finalGradescopeLinks = dedupeToolLinksByCourse(gradescopeLinks);
+  const finalGradescopeLinks = discoverGradescopeLti ? dedupeToolLinksByCourse(gradescopeLinks) : [];
 
   // Notify caller immediately so external WeBWorK & Gradescope scrapes overlap with Phase 4 submission checks
   if (typeof onExternalLinksReady === "function") {
     try {
       onExternalLinksReady({
+        courses: [...courses],
         webworkLinks: finalWebworkLinks,
         gradescopeLinks: finalGradescopeLinks,
         cookies: [...cookieJar]

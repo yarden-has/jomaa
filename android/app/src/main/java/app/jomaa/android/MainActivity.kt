@@ -34,17 +34,22 @@ class MainActivity : AppCompatActivity() {
     private const val LIGHT_PAGE_COLOR = 0xFFECEDF0.toInt()
 
     private const val STATE_PENDING_AUTH_ID = "pending_auth_request_id"
+    private const val STATE_PENDING_AUTH_PROVIDER = "pending_auth_provider"
     private const val PREFS_NAME = "jomaa_auth_handoff"
     private const val KEY_HAS_PENDING = "has_pending"
+    private const val KEY_PROVIDER = "provider"
     private const val KEY_COOKIES_JSON = "cookies_json"
     private const val KEY_USER_LABEL = "user_label"
+    private const val KEY_USER_EMAIL = "user_email"
     private const val KEY_COOKIES_CLEARED = "cookies_cleared"
     private const val KEY_SESSKEY = "sesskey"
   }
 
   private data class PendingAuthHandoff(
+    val provider: String,
     val cookiesJson: String,
     val userLabel: String,
+    val userEmail: String,
     val cookiesCleared: Boolean,
     val sesskey: String
   )
@@ -53,18 +58,22 @@ class MainActivity : AppCompatActivity() {
   private lateinit var statusBarSpacer: View
   private lateinit var webView: WebView
   private var bridge: NativeHttpBridge? = null
+  private var silentAuthRunner: SilentMoodleAuthRunner? = null
   private var webViewInitialized = false
   private var pendingAuthRequestId: String? = null
+  private var pendingAuthProvider: String = AuthActivity.PROVIDER_MOODLE
 
   private val authLauncher = registerForActivityResult(
     ActivityResultContracts.StartActivityForResult()
   ) { result ->
     val reqId = pendingAuthRequestId
+    val provider = result.data?.getStringExtra(AuthActivity.EXTRA_PROVIDER) ?: pendingAuthProvider
     pendingAuthRequestId = null
 
     if (result.resultCode == RESULT_OK) {
       val cookiesJson = result.data?.getStringExtra(AuthActivity.EXTRA_COOKIES_JSON) ?: "[]"
       val userLabel = result.data?.getStringExtra(AuthActivity.EXTRA_USER_LABEL) ?: ""
+      val userEmail = result.data?.getStringExtra(AuthActivity.EXTRA_USER_EMAIL) ?: ""
       val cookiesCleared = result.data?.getBooleanExtra(AuthActivity.EXTRA_COOKIES_CLEARED, false) ?: false
       val sesskey = result.data?.getStringExtra(AuthActivity.EXTRA_SESSKEY) ?: ""
 
@@ -73,16 +82,18 @@ class MainActivity : AppCompatActivity() {
         activeBridge.deliverAuthResult(
           id = reqId,
           status = "success",
+          provider = provider,
           cookiesJson = cookiesJson,
           userLabel = userLabel,
+          userEmail = userEmail,
           cookiesCleared = cookiesCleared,
           sesskey = sesskey
         )
       } else {
-        savePendingAuthHandoff(cookiesJson, userLabel, cookiesCleared, sesskey)
+        savePendingAuthHandoff(provider, cookiesJson, userLabel, userEmail, cookiesCleared, sesskey)
       }
     } else if (reqId != null) {
-      bridge?.deliverAuthResult(id = reqId, status = "cancelled")
+      bridge?.deliverAuthResult(id = reqId, status = "cancelled", provider = provider)
     }
   }
 
@@ -91,6 +102,8 @@ class MainActivity : AppCompatActivity() {
     super.onCreate(savedInstanceState)
     enableEdgeToEdge()
     pendingAuthRequestId = savedInstanceState?.getString(STATE_PENDING_AUTH_ID)
+    pendingAuthProvider = savedInstanceState?.getString(STATE_PENDING_AUTH_PROVIDER)
+      ?: AuthActivity.PROVIDER_MOODLE
 
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) {
       renderUnsupportedWebViewFallback()
@@ -135,16 +148,9 @@ class MainActivity : AppCompatActivity() {
       .build()
 
     val createdBridge = NativeHttpBridge(
-      onOpenAuth = { requestId, clearCookies ->
+      onOpenAuth = { opts ->
         runOnUiThread {
-          if (pendingAuthRequestId != null) {
-            bridge?.deliverAuthResult(id = requestId, status = "cancelled")
-            return@runOnUiThread
-          }
-          pendingAuthRequestId = requestId
-          val intent = Intent(this, AuthActivity::class.java)
-            .putExtra(AuthActivity.EXTRA_CLEAR_COOKIES, clearCookies)
-          authLauncher.launch(intent)
+          handleOpenAuthRequest(opts)
         }
       },
       onConsumePendingAuth = { requestId ->
@@ -154,8 +160,10 @@ class MainActivity : AppCompatActivity() {
             bridge?.deliverAuthResult(
               id = requestId,
               status = "success",
+              provider = pending.provider,
               cookiesJson = pending.cookiesJson,
               userLabel = pending.userLabel,
+              userEmail = pending.userEmail,
               cookiesCleared = pending.cookiesCleared,
               sesskey = pending.sesskey
             )
@@ -229,10 +237,65 @@ class MainActivity : AppCompatActivity() {
     webView.loadUrl(DASHBOARD_URL)
   }
 
+  private fun handleOpenAuthRequest(opts: OpenAuthOptions) {
+    if (pendingAuthRequestId != null) {
+      bridge?.deliverAuthResult(id = opts.requestId, status = "cancelled", provider = opts.provider)
+      return
+    }
+    pendingAuthRequestId = opts.requestId
+    pendingAuthProvider = opts.provider
+
+    if (opts.provider == AuthActivity.PROVIDER_MOODLE && opts.silentFirst && !opts.clearCookies) {
+      silentAuthRunner?.cancel()
+      val runner = SilentMoodleAuthRunner(
+        context = this,
+        hostContainer = rootContainer,
+        emailHint = opts.emailHint,
+        onSuccess = { silent ->
+          silentAuthRunner = null
+          val reqId = pendingAuthRequestId
+          pendingAuthRequestId = null
+          if (reqId != null) {
+            bridge?.deliverAuthResult(
+              id = reqId,
+              status = "success",
+              provider = AuthActivity.PROVIDER_MOODLE,
+              cookiesJson = silent.cookiesJson,
+              userLabel = silent.userLabel,
+              userEmail = silent.userEmail,
+              cookiesCleared = false,
+              sesskey = silent.sesskey
+            )
+          }
+        },
+        onFallbackToInteractive = {
+          silentAuthRunner = null
+          if (!isDestroyed && !isFinishing && pendingAuthRequestId == opts.requestId) {
+            launchInteractiveAuth(opts)
+          }
+        }
+      )
+      silentAuthRunner = runner
+      runner.start()
+      return
+    }
+
+    launchInteractiveAuth(opts)
+  }
+
+  private fun launchInteractiveAuth(opts: OpenAuthOptions) {
+    val intent = Intent(this, AuthActivity::class.java)
+      .putExtra(AuthActivity.EXTRA_PROVIDER, opts.provider)
+      .putExtra(AuthActivity.EXTRA_CLEAR_COOKIES, opts.clearCookies)
+      .putExtra(AuthActivity.EXTRA_EMAIL_HINT, opts.emailHint)
+    authLauncher.launch(intent)
+  }
+
   override fun onSaveInstanceState(outState: Bundle) {
     super.onSaveInstanceState(outState)
     if (pendingAuthRequestId != null) {
       outState.putString(STATE_PENDING_AUTH_ID, pendingAuthRequestId)
+      outState.putString(STATE_PENDING_AUTH_PROVIDER, pendingAuthProvider)
     }
   }
 
@@ -250,15 +313,19 @@ class MainActivity : AppCompatActivity() {
   }
 
   private fun savePendingAuthHandoff(
+    provider: String,
     cookiesJson: String,
     userLabel: String,
+    userEmail: String,
     cookiesCleared: Boolean,
     sesskey: String
   ) {
     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
       .putBoolean(KEY_HAS_PENDING, true)
+      .putString(KEY_PROVIDER, provider)
       .putString(KEY_COOKIES_JSON, cookiesJson)
       .putString(KEY_USER_LABEL, userLabel)
+      .putString(KEY_USER_EMAIL, userEmail)
       .putBoolean(KEY_COOKIES_CLEARED, cookiesCleared)
       .putString(KEY_SESSKEY, sesskey)
       .apply()
@@ -267,12 +334,14 @@ class MainActivity : AppCompatActivity() {
   private fun consumePendingAuthHandoff(): PendingAuthHandoff? {
     val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     if (!prefs.getBoolean(KEY_HAS_PENDING, false)) return null
+    val provider = prefs.getString(KEY_PROVIDER, AuthActivity.PROVIDER_MOODLE) ?: AuthActivity.PROVIDER_MOODLE
     val cookiesJson = prefs.getString(KEY_COOKIES_JSON, "[]") ?: "[]"
     val userLabel = prefs.getString(KEY_USER_LABEL, "") ?: ""
+    val userEmail = prefs.getString(KEY_USER_EMAIL, "") ?: ""
     val cookiesCleared = prefs.getBoolean(KEY_COOKIES_CLEARED, false)
     val sesskey = prefs.getString(KEY_SESSKEY, "") ?: ""
     prefs.edit().clear().apply()
-    return PendingAuthHandoff(cookiesJson, userLabel, cookiesCleared, sesskey)
+    return PendingAuthHandoff(provider, cookiesJson, userLabel, userEmail, cookiesCleared, sesskey)
   }
 
   private fun applySystemBarsTheme(theme: String) {
@@ -287,6 +356,8 @@ class MainActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    silentAuthRunner?.cancel()
+    silentAuthRunner = null
     bridge?.shutdown()
     if (webViewInitialized) {
       webView.stopLoading()

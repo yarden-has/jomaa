@@ -989,3 +989,57 @@ export function parseGradescopeCoursePage(
 
   return results;
 }
+
+/**
+ * Parses a Gradescope logged-in student dashboard HTML (https://www.gradescope.com/)
+ * into course descriptors grouped by term order (newest term first).
+ */
+export function parseGradescopeDashboardPage(html, baseUrl = "https://www.gradescope.com/") {
+  const rawHtml = String(html ?? "");
+  const courses = [];
+  const seenIds = new Set();
+
+  let scanHtml = rawHtml;
+  const studentHeadingMatch = rawHtml.match(/<h1\b[^>]*>\s*Student\s+Courses\s*<\/h1>([\s\S]*)/i);
+  if (studentHeadingMatch) {
+    scanHtml = studentHeadingMatch[1];
+  }
+
+  const tokenRe = /<h2\b[^>]*class=["'][^"']*courseList--term[^"']*["'][^>]*>([\s\S]*?)<\/h2>|<a\b([^>]*class=["'][^"']*courseBox[^"']*["'][^>]*)>([\s\S]*?)<\/a>/gi;
+  let currentTerm = "";
+  let m;
+
+  while ((m = tokenRe.exec(scanHtml)) !== null) {
+    if (m[1] !== undefined) {
+      currentTerm = stripHtmlTags(m[1]);
+      continue;
+    }
+
+    const attrs = m[2] || "";
+    const inner = m[3] || "";
+    if (/courseBox-new/i.test(attrs)) continue;
+
+    const hrefMatch = attrs.match(/\bhref=(?:"([^"]+)"|'([^']+)')/i);
+    const rawHref = decodeHtmlEntities(hrefMatch ? (hrefMatch[1] || hrefMatch[2] || "") : "");
+    const idMatch = rawHref.match(/\/courses\/(\d+)\b/);
+    if (!idMatch) continue;
+    const courseId = idMatch[1];
+    if (seenIds.has(courseId)) continue;
+    seenIds.add(courseId);
+
+    const shortMatch = inner.match(/class=["'][^"']*courseBox--shortname[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+    const nameMatch = inner.match(/class=["'][^"']*courseBox--name[^"']*["'][^>]*>([\s\S]*?)<\/[^>]+>/i);
+    const shortName = shortMatch ? stripHtmlTags(shortMatch[1]) : "";
+    const fullName = nameMatch ? stripHtmlTags(nameMatch[1]) : stripHtmlTags(inner);
+
+    courses.push({
+      courseId,
+      shortName,
+      fullName: fullName || shortName || `Gradescope ${courseId}`,
+      term: currentTerm,
+      url: resolveRelativeUrl(baseUrl, `/courses/${courseId}`)
+    });
+  }
+
+  return courses;
+}
