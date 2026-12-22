@@ -1,3 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Jomaa</string>
+    <string name="auth_title">התחברות לטכניון</string>
+    <string name="auth_cancel">ביטול</string>
+    <string name="auth_switch_account">החלף חשבון</string>
 </resources>
