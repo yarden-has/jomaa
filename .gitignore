@@ -15,6 +15,7 @@ node_modules/
 .env*
 android/app/src/main/assets/web/
 android/.gradle/
+android/.idea/
 android/app/build/
 android/build/
 android/local.properties

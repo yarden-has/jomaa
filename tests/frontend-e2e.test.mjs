@@ -457,6 +457,9 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
     const textAfterWwFail = await page.locator("#coursesContainer").innerText();
     assert.ok(textAfterWwFail.includes("HW2"), "Cached WeBWorK HW2 must be preserved on transient WeBWorK failure");
     assert.equal(await page.locator("#errorBanner").getAttribute("data-visible"), "true");
+    const wwBannerText = await page.locator("#errorBanner").innerText();
+    assert.ok(wwBannerText.includes("WeBWorK"), `Expected failing source name in error banner, got: ${wwBannerText}`);
+    assert.ok(wwBannerText.includes("TIMEOUT"), `Expected error code in error banner, got: ${wwBannerText}`);
 
     // 10c. Switch Account (cookiesCleared: true) replaces old cookies & clears stale user cache (Important #5)
     await page.evaluate(() => {

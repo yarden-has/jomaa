@@ -81,6 +81,40 @@ class NativeHttpExecutorTest {
     )
     assertFalse(result.ok)
     assertEquals("DISALLOWED_HOST", result.errorCode)
+    assertTrue(
+      "Expected blocked host in error message, got: ${result.error}",
+      result.error?.contains("evil.example.com") == true
+    )
+  }
+
+  @Test
+  fun sendsBrowserDefaultsAndOmitsBlankCookieHeader() {
+    var captured: Request? = null
+    val factory = fakeCallFactory { req ->
+      captured = req
+      resp(req, 200, body = "ok")
+    }
+    val executor = NativeHttpExecutor(factory)
+    val result = executor.execute(
+      NativeHttpRequest(
+        url = "https://lti.int.turnitin.com/launch/gs",
+        method = "POST",
+        headers = mapOf("Cookie" to "   ", "Content-Type" to "application/x-www-form-urlencoded"),
+        body = "iss=moodle",
+        redirect = "manual"
+      )
+    )
+    assertTrue(result.ok)
+    val sent = captured!!
+    assertNull("Blank Cookie header must be omitted", sent.header("Cookie"))
+    assertTrue(
+      "Default User-Agent should be Chrome-like, got: ${sent.header("User-Agent")}",
+      sent.header("User-Agent")?.contains("Chrome/") == true
+    )
+    assertTrue(
+      "Default Accept header should include text/html, got: ${sent.header("Accept")}",
+      sent.header("Accept")?.contains("text/html") == true
+    )
   }
 
   @Test

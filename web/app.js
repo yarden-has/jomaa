@@ -782,20 +782,29 @@ async function runSync({ allowAuthPrompt = true } = {}) {
     }
 
     const syncExternalLinks = async (syncFn, links, sourceName) => {
-      if (!links.length) return { tasks: [], failedCount: 0 };
+      if (!links.length) return { tasks: [], failedCount: 0, failures: [] };
       const results = await Promise.all(
         links.map(async (link) => {
           try {
             const res = await syncFn({ cookies, link, fetchImpl });
-            return { ok: true, link, res };
-          } catch {
-            return { ok: false, link, res: { assignments: [], cookies: [] } };
+            if (res?.warning && (!Array.isArray(res.assignments) || res.assignments.length === 0)) {
+              return { ok: false, link, res, reason: String(res.warning) };
+            }
+            return { ok: true, link, res, reason: "" };
+          } catch (err) {
+            const code = err?.code ? String(err.code) : "";
+            const msg = err?.message ? String(err.message) : "";
+            const reason = code && msg && !msg.includes(code)
+              ? `${code}: ${msg}`
+              : (code || msg || "UNKNOWN");
+            return { ok: false, link, res: { assignments: [], cookies: [] }, reason };
           }
         })
       );
       const tasks = [];
       const seenTaskIds = new Set();
       let failedCount = 0;
+      const failures = [];
 
       const pushUnique = (t) => {
         if (isExcludedClientTask(t)) return;
@@ -815,6 +824,7 @@ async function runSync({ allowAuthPrompt = true } = {}) {
           }
         } else {
           failedCount += 1;
+          if (item.reason) failures.push(item.reason);
           const linkCourseKey = String(item.link?.course_key || "");
           for (const cachedTask of previousAssignments) {
             if (
@@ -826,7 +836,7 @@ async function runSync({ allowAuthPrompt = true } = {}) {
           }
         }
       }
-      return { tasks, failedCount };
+      return { tasks, failedCount, failures };
     };
 
     let partialWarning = "";
@@ -843,8 +853,17 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       ]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
       state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
-      if (wwRes.failedCount > 0 || gsRes.failedCount > 0) {
-        partialWarning = "חלק מהמטלות מ-WeBWorK/Gradescope לא עודכנו (מוצגים נתונים שמורים).";
+      const failedParts = [];
+      if (wwRes.failedCount > 0) {
+        const detail = wwRes.failures[0] ? ` (${wwRes.failures[0]})` : "";
+        failedParts.push(`WeBWorK${detail}`);
+      }
+      if (gsRes.failedCount > 0) {
+        const detail = gsRes.failures[0] ? ` (${gsRes.failures[0]})` : "";
+        failedParts.push(`Gradescope${detail}`);
+      }
+      if (failedParts.length > 0) {
+        partialWarning = `שגיאה בסנכרון ${failedParts.join(" | ")} — מוצגים נתונים שמורים.`;
       }
     } else {
       state.assignments = [...moodleTasks];

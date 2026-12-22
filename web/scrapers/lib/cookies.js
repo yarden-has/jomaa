@@ -106,7 +106,7 @@ export function mergeCookieJars(existing = [], incoming = []) {
   return Array.from(map.values());
 }
 
-export async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookieJar, maxRedirects = 6) {
+export async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookieJar, maxRedirects = 10) {
   let currentUrl = initialUrl;
   let method = initOpts?.method || "GET";
   let body = initOpts?.body;
@@ -115,10 +115,13 @@ export async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookie
   let lastResp = null;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const reqHeaders = {
-      ...extraHeaders,
-      Cookie: serializeCookieHeader(jar, currentUrl)
-    };
+    const reqHeaders = { ...extraHeaders };
+    const serializedCookie = serializeCookieHeader(jar, currentUrl);
+    if (serializedCookie) {
+      reqHeaders.Cookie = serializedCookie;
+    } else {
+      delete reqHeaders.Cookie;
+    }
     if (method === "GET" || method === "HEAD") {
       delete reqHeaders["Content-Type"];
     }

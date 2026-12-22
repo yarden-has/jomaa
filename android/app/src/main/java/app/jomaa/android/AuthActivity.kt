@@ -3,12 +3,16 @@ package app.jomaa.android
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.graphics.Bitmap
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -21,6 +25,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
 
 class AuthActivity : AppCompatActivity() {
@@ -34,14 +39,19 @@ class AuthActivity : AppCompatActivity() {
     private const val MOODLE_BASE_URL = "https://moodle26.technion.ac.il"
     private const val OIDC_LOGIN_URL = "$MOODLE_BASE_URL/auth/oidc/?source=loginpage"
     private val EXTERNAL_AUTH_SCHEMES = setOf("msauth", "msauthv2", "fido", "intent")
+    private const val SESSKEY_POLL_INTERVAL_MS = 150L
+    private const val SESSKEY_POLL_MAX_ATTEMPTS = 40
   }
 
   private lateinit var webView: WebView
   private lateinit var progressBar: ProgressBar
   private lateinit var errorOverlay: View
   private lateinit var errorText: TextView
+  private lateinit var completingOverlay: View
   private val completed = AtomicBoolean(false)
+  private val handler = Handler(Looper.getMainLooper())
   private var didClearCookies = false
+  private var pollRunnable: Runnable? = null
 
   @SuppressLint("SetJavaScriptEnabled")
   override fun onCreate(savedInstanceState: Bundle?) {
@@ -64,6 +74,7 @@ class AuthActivity : AppCompatActivity() {
     webView = findViewById(R.id.authWebView)
     errorOverlay = findViewById(R.id.authErrorOverlay)
     errorText = findViewById(R.id.authErrorText)
+    completingOverlay = findViewById(R.id.authCompletingOverlay)
 
     val cookieManager = CookieManager.getInstance()
     cookieManager.setAcceptCookie(true)
@@ -85,6 +96,23 @@ class AuthActivity : AppCompatActivity() {
     }
 
     webView.webViewClient = object : WebViewClient() {
+      override fun shouldInterceptRequest(
+        view: WebView,
+        request: WebResourceRequest
+      ): WebResourceResponse? {
+        if (HostAllowlist.isSkippableMoodleAuthAssetUrl(request.url.toString())) {
+          return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            204,
+            "No Content",
+            emptyMap(),
+            ByteArrayInputStream(ByteArray(0))
+          )
+        }
+        return super.shouldInterceptRequest(view, request)
+      }
+
       override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
         val uri = request.url
         val scheme = uri.scheme?.lowercase() ?: return true
@@ -108,6 +136,26 @@ class AuthActivity : AppCompatActivity() {
         return true
       }
 
+      override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+        super.onPageStarted(view, url, favicon)
+        if (url == null || completed.get()) return
+        if (HostAllowlist.isMoodleAuthenticatedLandingUrl(url)) {
+          completingOverlay.visibility = View.VISIBLE
+          startSesskeyPolling(view)
+        } else {
+          stopSesskeyPolling()
+          completingOverlay.visibility = View.GONE
+        }
+      }
+
+      override fun onPageCommitVisible(view: WebView, url: String?) {
+        super.onPageCommitVisible(view, url)
+        if (url == null || completed.get()) return
+        if (HostAllowlist.isMoodleAuthenticatedLandingUrl(url)) {
+          verifyMoodleSessionAndFinish(view)
+        }
+      }
+
       override fun onReceivedError(
         view: WebView,
         request: WebResourceRequest,
@@ -115,6 +163,8 @@ class AuthActivity : AppCompatActivity() {
       ) {
         super.onReceivedError(view, request, error)
         if (request.isForMainFrame) {
+          stopSesskeyPolling()
+          completingOverlay.visibility = View.GONE
           showErrorOverlay(getString(R.string.auth_offline_error))
         }
       }
@@ -135,6 +185,8 @@ class AuthActivity : AppCompatActivity() {
 
     findViewById<Button>(R.id.authSwitchAccountBtn).setOnClickListener {
       didClearCookies = true
+      stopSesskeyPolling()
+      completingOverlay.visibility = View.GONE
       hideErrorOverlay()
       cookieManager.removeAllCookies {
         cookieManager.flush()
@@ -177,6 +229,28 @@ class AuthActivity : AppCompatActivity() {
     }
   }
 
+  private fun startSesskeyPolling(view: WebView) {
+    stopSesskeyPolling()
+    var attempts = 0
+    val runnable = object : Runnable {
+      override fun run() {
+        if (completed.get() || isDestroyed || isFinishing) return
+        attempts += 1
+        verifyMoodleSessionAndFinish(view)
+        if (attempts < SESSKEY_POLL_MAX_ATTEMPTS && !completed.get()) {
+          handler.postDelayed(this, SESSKEY_POLL_INTERVAL_MS)
+        }
+      }
+    }
+    pollRunnable = runnable
+    handler.postDelayed(runnable, SESSKEY_POLL_INTERVAL_MS)
+  }
+
+  private fun stopSesskeyPolling() {
+    pollRunnable?.let { handler.removeCallbacks(it) }
+    pollRunnable = null
+  }
+
   private fun showErrorOverlay(message: String) {
     errorText.text = message
     errorOverlay.visibility = View.VISIBLE
@@ -215,6 +289,8 @@ class AuthActivity : AppCompatActivity() {
       if (!parsed.optBoolean("ok", false)) return@evaluateJavascript
       if (!completed.compareAndSet(false, true)) return@evaluateJavascript
 
+      stopSesskeyPolling()
+      view.stopLoading()
       val cm = CookieManager.getInstance()
       cm.flush()
       val cookies = CookieExtractor.extractAll(cookieProvider = { targetUrl -> cm.getCookie(targetUrl) })
@@ -228,6 +304,7 @@ class AuthActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    stopSesskeyPolling()
     webView.stopLoading()
     webView.destroy()
     super.onDestroy()

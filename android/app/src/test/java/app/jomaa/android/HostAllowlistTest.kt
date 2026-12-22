@@ -16,7 +16,11 @@ class HostAllowlistTest {
       "https://account.microsoft.com/auth",
       "https://www.gradescope.com/courses/777111",
       "https://gradescope.com/courses/777111",
-      "https://lti.int.turnitin.com/launch/gs"
+      "https://www.gradescope.eu/courses/777111",
+      "https://www.gradescope.ca/courses/777111",
+      "https://lti.int.turnitin.com/launch/gs",
+      "https://api.turnitinuk.com/launch",
+      "https://lti.tii.com/launch"
     )
     for (url in allowed) {
       assertTrue("Expected allowed: $url", HostAllowlist.isAllowedOutboundUrl(url))
@@ -62,5 +66,17 @@ class HostAllowlistTest {
     assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il/auth/oidc/"))
     assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il.evil.com/my/"))
     assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("http://moodle26.technion.ac.il/my/"))
+  }
+
+  @Test
+  fun skippableMoodleAuthAssetBlocksOnlyHeavyMoodleStaticAssets() {
+    assertTrue(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/theme/image.php/boost/core/1/i/course"))
+    assertTrue(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/pluginfile.php/123/course/overviewfiles/banner.png"))
+    assertTrue(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/theme/styles.php/boost/1/all.css"))
+    assertTrue(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/lib/fonts/Heebo.woff2"))
+    assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/my/"))
+    assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/auth/oidc/?source=loginpage"))
+    assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://moodle26.technion.ac.il/lib/requirejs.php/1/core.js"))
+    assertFalse(HostAllowlist.isSkippableMoodleAuthAssetUrl("https://login.microsoftonline.com/assets/logo.png"))
   }
 }

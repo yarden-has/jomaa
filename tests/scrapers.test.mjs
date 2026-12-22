@@ -995,3 +995,63 @@ test("webwork missing, reduced-credit, nested, classic table, and unnamed LTI di
   assert.equal(moodleUnnamedRes.webworkLinks.length, 1);
   assert.ok(moodleUnnamedRes.webworkLinks[0].launch_url.includes("88999"));
 });
+
+test("executeMoodleSync deduplicates Gradescope links per course preferring LTI over direct anchor", async () => {
+  const res = await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    moodleUrl: "https://moodle26.technion.ac.il",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.endsWith("/my/")) {
+        return {
+          url: u,
+          headers: { getSetCookie: () => [] },
+          text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk_dedup"}};</script></body>'
+        };
+      }
+      if (u.endsWith("/calendar/export.php")) {
+        return { url: u, headers: { getSetCookie: () => [] }, text: async () => "" };
+      }
+      if (u.includes("core_calendar_get_action_events_by_timesort")) {
+        return { json: async () => [{ error: false, data: { events: [] } }] };
+      }
+      if (u.includes("core_course_get_enrolled_courses_by_timeline_classification")) {
+        return {
+          json: async () => [
+            {
+              error: false,
+              data: {
+                courses: [
+                  {
+                    id: 700,
+                    fullname: "מבוא למדעי המחשב ח' - 02340114",
+                    viewurl: "https://moodle26.technion.ac.il/course/view.php?id=700"
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (u.includes("/course/view.php?id=700")) {
+        return {
+          text: async () => `
+            <ul>
+              <li class="activity">
+                <a href="https://www.gradescope.com/courses/777111">גריידסקופ ישיר</a>
+              </li>
+              <li class="activity">
+                <a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=88123"><span class="instancename">Gradescope</span></a>
+              </li>
+            </ul>
+          `
+        };
+      }
+      return { text: async () => "" };
+    },
+    nowTs: 1794000000
+  });
+  assert.equal(res.gradescopeLinks.length, 1);
+  assert.equal(res.gradescopeLinks[0].type, "lti");
+  assert.equal(res.gradescopeLinks[0].launch_url, "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123");
+});

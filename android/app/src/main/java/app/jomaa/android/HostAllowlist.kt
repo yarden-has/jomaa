@@ -15,7 +15,16 @@ object HostAllowlist {
     "live.com",
     "microsoft.com",
     "gradescope.com",
-    "turnitin.com"
+    "gradescope.ca",
+    "gradescope.eu",
+    "turnitin.com",
+    "turnitinuk.com",
+    "tii.com"
+  )
+
+  private val SKIPPABLE_ASSET_EXTENSIONS = listOf(
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".css", ".woff", ".woff2", ".ttf", ".eot"
   )
 
   fun parseAllowedOutboundUrl(rawUrl: String?): HttpUrl? {
@@ -34,6 +43,18 @@ object HostAllowlist {
 
   fun isAllowedOutboundUrl(rawUrl: String?): Boolean = parseAllowedOutboundUrl(rawUrl) != null
 
+  fun describeHostForError(rawUrl: String?): String {
+    if (rawUrl.isNullOrBlank()) return "empty"
+    val parsed = rawUrl.trim().toHttpUrlOrNull()
+    if (parsed != null) return "${parsed.scheme}://${parsed.host}"
+    return try {
+      val uri = URI(rawUrl.trim())
+      "${uri.scheme ?: "unknown"}://${uri.host ?: "unknown"}"
+    } catch (_: Exception) {
+      "invalid-url"
+    }
+  }
+
   fun isMoodleAuthenticatedLandingUrl(rawUrl: String?): Boolean {
     if (rawUrl.isNullOrBlank()) return false
     val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return false
@@ -41,6 +62,24 @@ object HostAllowlist {
     if (!httpUrl.host.equals(MOODLE_HOST, ignoreCase = true)) return false
     val path = httpUrl.encodedPath.lowercase()
     return !path.contains("/login/") && !path.contains("/auth/oidc/")
+  }
+
+  fun isSkippableMoodleAuthAssetUrl(rawUrl: String?): Boolean {
+    if (rawUrl.isNullOrBlank()) return false
+    val httpUrl = rawUrl.trim().toHttpUrlOrNull() ?: return false
+    if (httpUrl.scheme != "https") return false
+    if (!httpUrl.host.equals(MOODLE_HOST, ignoreCase = true)) return false
+    val path = httpUrl.encodedPath.lowercase()
+    if (path.contains("/login/") || path.contains("/auth/oidc/")) return false
+    if (
+      path.startsWith("/theme/image.php") ||
+      path.startsWith("/theme/styles.php") ||
+      path.startsWith("/theme/font.php") ||
+      path.startsWith("/pluginfile.php")
+    ) {
+      return true
+    }
+    return SKIPPABLE_ASSET_EXTENSIONS.any { path.endsWith(it) }
   }
 
   fun isSafeExternalBrowserUrl(rawUrl: String?): Boolean {

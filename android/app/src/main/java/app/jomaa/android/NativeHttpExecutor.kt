@@ -31,11 +31,20 @@ class NativeHttpExecutor(
 ) {
   companion object {
     private val REDIRECT_STATUS_CODES = setOf(301, 302, 303, 307, 308)
+    const val DEFAULT_USER_AGENT =
+      "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    const val DEFAULT_ACCEPT =
+      "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+    const val DEFAULT_ACCEPT_LANGUAGE = "he-IL,he;q=0.9,en-US;q=0.8,en;q=0.7"
   }
 
   fun execute(req: NativeHttpRequest): NativeHttpResponse {
     var currentHttpUrl = HostAllowlist.parseAllowedOutboundUrl(req.url)
-      ?: return errorResponse(req.url, "DISALLOWED_HOST", "Outbound request blocked by host allowlist")
+      ?: return errorResponse(
+        req.url,
+        "DISALLOWED_HOST",
+        "Blocked host: ${HostAllowlist.describeHostForError(req.url)}"
+      )
 
     var currentMethod = req.method.uppercase().ifBlank { "GET" }
     var currentHeaders = LinkedHashMap(req.headers)
@@ -76,11 +85,12 @@ class NativeHttpExecutor(
             }
           }
           val resolved = currentHttpUrl.resolve(location)
-          val validatedNext = HostAllowlist.parseAllowedOutboundUrl(resolved?.toString())
+          val resolvedStr = resolved?.toString() ?: location
+          val validatedNext = HostAllowlist.parseAllowedOutboundUrl(resolvedStr)
             ?: return errorResponse(
-              resolved?.toString() ?: location,
+              resolvedStr,
               "DISALLOWED_HOST",
-              "Redirect target blocked by host allowlist"
+              "Blocked redirect host: ${HostAllowlist.describeHostForError(resolvedStr)}"
             )
 
           if (!validatedNext.host.equals(currentHttpUrl.host, ignoreCase = true)) {
@@ -131,15 +141,32 @@ class NativeHttpExecutor(
   ): Request {
     val builder = Request.Builder().url(httpUrl)
     var contentTypeHeader: String? = null
+    var hasUserAgent = false
+    var hasAccept = false
+    var hasAcceptLanguage = false
+
+    val isBodylessMethod = method == "GET" || method == "HEAD"
+    val requiresBody = method == "POST" || method == "PUT" || method == "PATCH"
+    val willAttachBody = !isBodylessMethod && (body != null || requiresBody)
+
     for ((name, value) in headers) {
+      if (name.equals("Cookie", ignoreCase = true) && value.isBlank()) {
+        continue
+      }
+      if (name.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+      if (name.equals("Accept", ignoreCase = true)) hasAccept = true
+      if (name.equals("Accept-Language", ignoreCase = true)) hasAcceptLanguage = true
       if (name.equals("Content-Type", ignoreCase = true)) {
         contentTypeHeader = value
+        if (willAttachBody) continue
       }
       builder.header(name, value)
     }
 
-    val isBodylessMethod = method == "GET" || method == "HEAD"
-    val requiresBody = method == "POST" || method == "PUT" || method == "PATCH"
+    if (!hasUserAgent) builder.header("User-Agent", DEFAULT_USER_AGENT)
+    if (!hasAccept) builder.header("Accept", DEFAULT_ACCEPT)
+    if (!hasAcceptLanguage) builder.header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE)
+
     val requestBody = when {
       isBodylessMethod -> null
       body != null -> body.toRequestBody(contentTypeHeader?.toMediaTypeOrNull())

@@ -196,6 +196,20 @@ export async function fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, s
   }
 }
 
+function dedupeToolLinksByCourse(links = []) {
+  const byCourse = new Map();
+  for (const link of links) {
+    if (!link) continue;
+    const key = String(link.course_id || link.course_key || link.url || "");
+    if (!key) continue;
+    const existing = byCourse.get(key);
+    if (!existing || (link.type === "lti" && existing.type !== "lti")) {
+      byCourse.set(key, link);
+    }
+  }
+  return Array.from(byCourse.values());
+}
+
 export async function executeMoodleSync({
   cookies = [],
   moodleUrl = "https://moodle26.technion.ac.il",
@@ -525,8 +539,8 @@ export async function executeMoodleSync({
   return {
     courses,
     assignments: filterExcludedTasks(moodleAssignments),
-    webworkLinks,
-    gradescopeLinks,
+    webworkLinks: dedupeToolLinksByCourse(webworkLinks),
+    gradescopeLinks: dedupeToolLinksByCourse(gradescopeLinks),
     cookies: cookieJar,
     moodleCalProp: activeCalProp
   };
