@@ -1,15 +1,17 @@
+import { executeMoodleSync } from "./scrapers/moodle.js";
+import { executeWebworkSync } from "./scrapers/webwork.js";
+import { executeGradescopeSync } from "./scrapers/gradescope.js";
+import { mergeCookieJars } from "./scrapers/lib/cookies.js";
+import { getDefaultBridge, createNativeFetch } from "./native-bridge.js";
+
 const STORAGE_KEYS = {
   COOKIES: "technion_session_cookies_v1",
   CACHE: "technion_assignments_cache_v1",
-  GUARD: "technion_login_guard_v1",
-  CREDS: "technion_local_creds_v1",
   CAL_PROP: "technion_moodle_cal_prop_v1",
   FILTERS: "technion_filter_prefs_v1",
   THEME: "technion_theme_v1",
   HIDDEN_TASKS: "technion_hidden_tasks_v1"
 };
-
-const SSO_COOLDOWN_MS = 60_000;
 
 let state = {
   courses: [],
@@ -27,8 +29,7 @@ let state = {
   hiddenTaskIds: new Set(),
   lastHiddenTaskId: null,
   undoToastTimer: null,
-  activeAttemptId: null,
-  twoFaCountdownInterval: null
+  isSyncing: false
 };
 
 const naturalTitleCollator = new Intl.Collator("he", {
@@ -137,97 +138,6 @@ function saveJson(key, value) {
   }
 }
 
-async function sha256Hex(text) {
-  const data = new TextEncoder().encode(text);
-  if (globalThis.crypto?.subtle) {
-    const hashBuf = await globalThis.crypto.subtle.digest("SHA-256", data);
-    return Array.from(new Uint8Array(hashBuf))
-      .map(b => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  // Fallback simple hash if Web Crypto unavailable in non-HTTPS test context
-  let h = 0;
-  for (let i = 0; i < text.length; i++) {
-    h = (Math.imul(31, h) + text.charCodeAt(i)) | 0;
-  }
-  return String(h >>> 0);
-}
-
-async function encryptLocalCreds(email, password) {
-  if (!globalThis.crypto?.subtle) {
-    return { email, enc: btoa(encodeURIComponent(password)), fallback: true };
-  }
-  const keyMaterial = await crypto.subtle.importKey(
-    "raw",
-    new TextEncoder().encode(`technion-local-key:${location.origin}`),
-    { name: "PBKDF2" },
-    false,
-    ["deriveKey"]
-  );
-  const key = await crypto.subtle.deriveKey(
-    {
-      name: "PBKDF2",
-      salt: new TextEncoder().encode("technion-assignments-salt-v1"),
-      iterations: 10000,
-      hash: "SHA-256"
-    },
-    keyMaterial,
-    { name: "AES-GCM", length: 256 },
-    false,
-    ["encrypt", "decrypt"]
-  );
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const cipherBuf = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
-    key,
-    new TextEncoder().encode(password)
-  );
-  return {
-    email,
-    iv: Array.from(iv),
-    cipher: Array.from(new Uint8Array(cipherBuf))
-  };
-}
-
-async function decryptLocalCreds(stored) {
-  if (!stored || !stored.email) return null;
-  if (stored.fallback && stored.enc) {
-    return { email: stored.email, password: decodeURIComponent(atob(stored.enc)) };
-  }
-  if (!globalThis.crypto?.subtle || !Array.isArray(stored.iv) || !Array.isArray(stored.cipher)) {
-    return { email: stored.email, password: "" };
-  }
-  try {
-    const keyMaterial = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(`technion-local-key:${location.origin}`),
-      { name: "PBKDF2" },
-      false,
-      ["deriveKey"]
-    );
-    const key = await crypto.subtle.deriveKey(
-      {
-        name: "PBKDF2",
-        salt: new TextEncoder().encode("technion-assignments-salt-v1"),
-        iterations: 10000,
-        hash: "SHA-256"
-      },
-      keyMaterial,
-      { name: "AES-GCM", length: 256 },
-      false,
-      ["encrypt", "decrypt"]
-    );
-    const plainBuf = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: new Uint8Array(stored.iv) },
-      key,
-      new Uint8Array(stored.cipher)
-    );
-    return { email: stored.email, password: new TextDecoder().decode(plainBuf) };
-  } catch {
-    return { email: stored.email, password: "" };
-  }
-}
-
 // --- Theme Management ---
 
 function applyThemeVisuals(theme) {
@@ -240,6 +150,7 @@ function applyThemeVisuals(theme) {
   if (metaTheme) {
     metaTheme.setAttribute("content", theme === "dark" ? "#0E1014" : "#161920");
   }
+  getDefaultBridge().setTheme(theme);
 }
 
 function initTheme() {
@@ -459,7 +370,6 @@ function buildCourseGroups() {
       });
     }
     const g = groupsMap.get(key);
-    // Prefer Hebrew course name if current group name is just an ID
     if (task.course_name && /[א-ת]/.test(task.course_name) && !/[א-ת]/.test(g.course_name)) {
       g.course_name = task.course_name;
     }
@@ -508,13 +418,11 @@ function renderDashboard() {
         if (!isTaskHidden(t)) return false;
       } else {
         if (isTaskHidden(t)) return false;
-        // Status chip filter
         if (state.activeStatusChip === "open_incomplete" && (t.open_state !== "open" || t.completed)) return false;
         if (state.activeStatusChip === "not_open" && t.open_state !== "not_open") return false;
         if (state.activeStatusChip === "completed" && !t.completed) return false;
       }
 
-      // End Date filter
       if (state.dueFilter === "72h" && !isDueWithinHours(t, 72, nowSec)) return false;
       if (state.dueFilter === "14d" && !isDueWithinHours(t, 14 * 24, nowSec)) return false;
       if (state.dueFilter === "custom" && customMaxSec !== null) {
@@ -531,7 +439,7 @@ function renderDashboard() {
       state.courseSort[group.course_key] = { field: "due", dir: "asc" };
     }
     if (state.courseExpanded[group.course_key] === undefined) {
-      state.courseExpanded[group.course_key] = true; // Start expanded per spec
+      state.courseExpanded[group.course_key] = true;
     }
 
     const sortState = state.courseSort[group.course_key];
@@ -721,7 +629,7 @@ function renderDashboard() {
   }
 }
 
-// --- Sync Orchestration (Approach B: /api/moodle -> parallel /api/webwork) ---
+// --- On-Device Sync & Interactive Auth Orchestration ---
 
 function setSyncBanner(visible, text = "") {
   const banner = document.getElementById("syncBanner");
@@ -736,42 +644,77 @@ function setErrorBanner(visible, text = "") {
   banner.textContent = text;
 }
 
-async function runSync() {
+function formatSyncError(err) {
+  const code = err?.code || "";
+  if (code === "NETWORK_ERROR") {
+    return "אין חיבור לאינטרנט או שלא ניתן להגיע לשרתי הטכניון. בדוק את החיבור ונסה שוב.";
+  }
+  if (code === "TIMEOUT") {
+    return "תם הזמן לתגובה משרתי הטכניון. נסה שוב בעוד רגע.";
+  }
+  if (code === "DISALLOWED_HOST") {
+    return "בקשת רשת נחסמה מטעמי אבטחה.";
+  }
+  return err?.message || "אירעה שגיאה בעת הסנכרון.";
+}
+
+async function handleInteractiveAuth({ clearCookies = false, triggerSync = true } = {}) {
+  const bridge = getDefaultBridge();
+  setErrorBanner(false);
+  const authRes = await bridge.openAuth({ clearCookies });
+
+  if (!authRes || authRes.status === "cancelled") {
+    return { status: "cancelled" };
+  }
+
+  if (authRes.status !== "success") {
+    setErrorBanner(true, authRes.error || "אירעה שגיאה בהתחברות לטכניון.");
+    return { status: "error" };
+  }
+
+  const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
+  const merged = mergeCookieJars(existingCookies, authRes.cookies || []);
+  saveJson(STORAGE_KEYS.COOKIES, merged);
+
+  if (authRes.userLabel) {
+    state.userEmail = authRes.userLabel;
+    const cached = loadJson(STORAGE_KEYS.CACHE, null);
+    if (cached && typeof cached === "object") {
+      saveJson(STORAGE_KEYS.CACHE, { ...cached, userEmail: state.userEmail });
+    }
+  }
+  updateHeaderStatus();
+
+  if (triggerSync) {
+    await runSync({ allowAuthPrompt: false });
+  }
+  return { status: "success" };
+}
+
+async function runSync({ allowAuthPrompt = true } = {}) {
+  if (state.isSyncing) return;
+  state.isSyncing = true;
   setErrorBanner(false);
   const syncBtn = document.getElementById("syncNowBtn");
   syncBtn.disabled = true;
 
+  const bridge = getDefaultBridge();
+  const fetchImpl = createNativeFetch(bridge);
   let cookies = loadJson(STORAGE_KEYS.COOKIES, []);
   const moodleCalProp = localStorage.getItem(STORAGE_KEYS.CAL_PROP) || "";
-  const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
-  const hintEmail = state.userEmail || savedCreds?.email || "";
+  let shouldTriggerInteractiveAuth = false;
 
   try {
     setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
-    const moodleResp = await fetch("/api/moodle", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        cookies,
-        includeClosed: true,
-        email: hintEmail,
-        moodleCalProp,
-        cachedCourses: state.courses
-      })
+    const moodleData = await executeMoodleSync({
+      cookies,
+      includeClosed: true,
+      email: state.userEmail,
+      moodleCalProp,
+      cachedCourses: state.courses,
+      fetchImpl
     });
 
-    if (moodleResp.status === 401) {
-      setSyncBanner(false);
-      await openAuthModal({ autoSubmit: true });
-      return;
-    }
-
-    if (!moodleResp.ok) {
-      const errObj = await moodleResp.json().catch(() => ({}));
-      throw new Error(errObj.error || `שגיאה בסנכרון מול Moodle (${moodleResp.status})`);
-    }
-
-    const moodleData = await moodleResp.json();
     cookies = moodleData.cookies || cookies;
     saveJson(STORAGE_KEYS.COOKIES, cookies);
     if (moodleData.moodleCalProp) {
@@ -788,46 +731,36 @@ async function runSync() {
     const moodleTasks = (moodleData.assignments || []).filter(t => !isExcludedClientTask(t));
 
     if (moodleData.authExpired) {
-      // Session expired: keep any cached tasks steady instead of flashing unverified iCal events before re-auth
-      setSyncBanner(false);
-      await openAuthModal({ autoSubmit: true });
-      return;
+      const expiredErr = new Error("SESSION_EXPIRED");
+      expiredErr.statusCode = 401;
+      throw expiredErr;
     }
 
     const hadCachedTasks = state.assignments.length > 0;
     const wwLinks = moodleData.webworkLinks || [];
     const gsLinks = moodleData.gradescopeLinks || [];
 
-    // On a cold start (empty dashboard), render verified Moodle tasks immediately so subsequent external tasks are only added.
-    // On a reload (cached tasks already visible), wait for external tools and commit atomically to prevent flicker/disappearing rows.
     if (!hadCachedTasks) {
       state.assignments = [...moodleTasks];
       applyCoursePrefsToSelection();
       renderDashboard();
     }
 
-    // Step 2: Fetch WeBWorK & Gradescope courses in parallel
-    const syncExternalTool = async (endpoint, links) => {
+    const syncExternalLinks = async (syncFn, links) => {
       if (!links.length) return [];
       const results = await Promise.all(
         links.map(async (link) => {
           try {
-            const resp = await fetch(endpoint, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ cookies, link })
-            });
-            if (!resp.ok) return { assignments: [] };
-            return await resp.json();
+            return await syncFn({ cookies, link, fetchImpl });
           } catch {
-            return { assignments: [] };
+            return { assignments: [], cookies: [] };
           }
         })
       );
       const tasks = [];
       const seenTaskIds = new Set();
       for (const res of results) {
-        if (Array.isArray(res.assignments)) {
+        if (Array.isArray(res?.assignments)) {
           for (const t of res.assignments) {
             if (isExcludedClientTask(t)) continue;
             const tid = t?.id ? String(t.id) : "";
@@ -836,8 +769,8 @@ async function runSync() {
             tasks.push(t);
           }
         }
-        if (Array.isArray(res.cookies) && res.cookies.length > 0) {
-          cookies = res.cookies;
+        if (Array.isArray(res?.cookies) && res.cookies.length > 0) {
+          cookies = mergeCookieJars(cookies, res.cookies);
         }
       }
       return tasks;
@@ -851,8 +784,8 @@ async function runSync() {
       setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
 
       const [wwTasks, gsTasks] = await Promise.all([
-        syncExternalTool("/api/webwork", wwLinks),
-        syncExternalTool("/api/gradescope", gsLinks)
+        syncExternalLinks(executeWebworkSync, wwLinks),
+        syncExternalLinks(executeGradescopeSync, gsLinks)
       ]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
       state.assignments = [...moodleTasks, ...wwTasks, ...gsTasks];
@@ -872,10 +805,23 @@ async function runSync() {
     applyCoursePrefsToSelection();
     renderDashboard();
   } catch (err) {
-    setErrorBanner(true, err?.message || "אירעה שגיאה בעת הסנכרון.");
+    if (err?.statusCode === 401 || err?.message === "SESSION_EXPIRED") {
+      if (allowAuthPrompt) {
+        shouldTriggerInteractiveAuth = true;
+      } else {
+        setErrorBanner(true, "פג תוקף ההתחברות למודל. נסה להתחבר מחדש.");
+      }
+    } else {
+      setErrorBanner(true, formatSyncError(err));
+    }
   } finally {
     setSyncBanner(false);
     syncBtn.disabled = false;
+    state.isSyncing = false;
+  }
+
+  if (shouldTriggerInteractiveAuth) {
+    await handleInteractiveAuth({ triggerSync: true });
   }
 }
 
@@ -892,353 +838,35 @@ function updateHeaderStatus() {
   }
 }
 
-// --- Auth & 40-Second 2FA Flow (With Mobile App-Switch Recovery) ---
+// --- Android Back Button Hook ---
 
-function setAuthLoading(visible, text = "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין") {
-  const box = document.getElementById("authLoadingBox");
-  const txt = document.getElementById("authLoadingText");
-  if (box) box.hidden = !visible;
-  if (txt && text) txt.textContent = text;
-}
-
-async function openAuthModal(opts = {}) {
-  const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
-  if (savedCreds?.email) {
-    document.getElementById("techEmailInput").value = savedCreds.email;
-  }
-  if (savedCreds?.password) {
-    document.getElementById("techPasswordInput").value = savedCreds.password;
-  }
-  setAuthLoading(false);
-  const forceBtn = document.getElementById("forceAuthBtn");
-  if (forceBtn) forceBtn.hidden = true;
-  document.getElementById("authCredentialsView").hidden = false;
-  document.getElementById("auth2faView").hidden = true;
-  document.getElementById("authModalError").setAttribute("data-visible", "false");
-  document.getElementById("authModal").setAttribute("data-open", "true");
-
-  if (opts?.autoSubmit && savedCreds?.email && savedCreds?.password) {
-    const guard = loadJson(STORAGE_KEYS.GUARD, {});
-    const credHash = await sha256Hex(`${savedCreds.email.trim().toLowerCase()}:${savedCreds.password}`);
-    const elapsedMs = Date.now() - (guard.last_sso_attempt_ts || 0);
-    if (
-      (!guard.failed_cred_hash || guard.failed_cred_hash !== credHash) &&
-      (!guard.last_sso_attempt_ts || elapsedMs >= SSO_COOLDOWN_MS)
-    ) {
-      await executeAuthSubmission(
-        savedCreds.email.trim(),
-        savedCreds.password,
-        document.getElementById("rememberCredsCheckbox").checked
-      );
-    }
-  }
-}
-
-function closeAuthModal() {
-  clearInterval(state.twoFaCountdownInterval);
-  state.activeAttemptId = null;
-  setAuthLoading(false);
-  document.title = "ריכוז מטלות — הטכניון";
-  document.getElementById("authModal").setAttribute("data-open", "false");
-}
-
-function showAuthModalError(msg) {
-  clearInterval(state.twoFaCountdownInterval);
-  setAuthLoading(false);
-  const submitBtn = document.getElementById("submitAuthBtn");
-  if (submitBtn) submitBtn.disabled = false;
-  const forceBtn = document.getElementById("forceAuthBtn");
-  if (forceBtn) {
-    forceBtn.disabled = false;
-    forceBtn.hidden = false;
-  }
-  const el = document.getElementById("authModalError");
-  el.textContent = msg;
-  el.setAttribute("data-visible", "true");
-  document.getElementById("authCredentialsView").hidden = false;
-  document.getElementById("auth2faView").hidden = true;
-}
-
-function clearSsoCooldownOnTimeout() {
-  const guard = loadJson(STORAGE_KEYS.GUARD, {});
-  if (guard && guard.last_sso_attempt_ts) {
-    delete guard.last_sso_attempt_ts;
-    saveJson(STORAGE_KEYS.GUARD, guard);
-  }
-}
-
-function start2faCountdown(code, timeoutSeconds = 40) {
-  setAuthLoading(false);
-  state.twoFaCountdownExpired = false;
-  document.getElementById("authCredentialsView").hidden = true;
-  document.getElementById("auth2faView").hidden = false;
-  document.getElementById("auth2faCodeBox").textContent = code;
-  document.title = `[${code}] אימות טכניון`;
-
-  // Request Screen WakeLock on mobile so screen doesn't sleep during 2FA
-  globalThis.navigator?.wakeLock?.request?.("screen")?.catch?.(() => {});
-
-  const startMs = Date.now();
-  const totalMs = timeoutSeconds * 1000;
-  const fillEl = document.getElementById("auth2faCountdownFill");
-  const timerTextEl = document.getElementById("auth2faTimerText");
-
-  clearInterval(state.twoFaCountdownInterval);
-  state.twoFaCountdownInterval = setInterval(() => {
-    const elapsed = Date.now() - startMs;
-    const remSec = Math.max(0, Math.ceil((totalMs - elapsed) / 1000));
-    const ratio = Math.max(0, (totalMs - elapsed) / totalMs);
-    fillEl.style.transform = `scaleX(${ratio})`;
-    timerTextEl.textContent = `${remSec}s / ${timeoutSeconds}s`;
-    if (remSec <= 0) {
-      clearInterval(state.twoFaCountdownInterval);
-      state.twoFaCountdownExpired = true;
-      timerTextEl.textContent = "מאמת אישור מול השרת...";
-      if (state.activeAttemptId) {
-        tryRecoverMobileAuthAttempt(state.activeAttemptId, { onExhaustedShowTimeout: true });
-      }
-    }
-  }, 250);
-}
-
-async function handleAuthSubmit(ev) {
-  ev.preventDefault();
-  const email = document.getElementById("techEmailInput").value.trim();
-  const password = document.getElementById("techPasswordInput").value;
-  const remember = document.getElementById("rememberCredsCheckbox").checked;
-  await executeAuthSubmission(email, password, remember, { force: false });
-}
-
-async function handleForceAuthClick() {
-  const form = document.getElementById("authForm");
-  if (form && typeof form.reportValidity === "function" && !form.reportValidity()) {
-    return;
-  }
-  const email = document.getElementById("techEmailInput").value.trim();
-  const password = document.getElementById("techPasswordInput").value;
-  const remember = document.getElementById("rememberCredsCheckbox").checked;
-  if (!email || !password) return;
-  localStorage.removeItem(STORAGE_KEYS.GUARD);
-  await executeAuthSubmission(email, password, remember, { force: true });
-}
-
-async function executeAuthSubmission(email, password, remember, opts = {}) {
-  const force = Boolean(opts?.force);
-  // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
-  const guard = force ? {} : loadJson(STORAGE_KEYS.GUARD, {});
-  const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
-
-  // Ignore false-positive empty-password errors caused by Microsoft slide-in transition
-  if (
-    guard.failed_reason &&
-    /please enter your password|enter your password|נא להזין|הזן את הסיסמה|הזן סיסמה|להזין סיסמה/i.test(guard.failed_reason)
-  ) {
-    delete guard.failed_cred_hash;
-    delete guard.failed_reason;
-    saveJson(STORAGE_KEYS.GUARD, guard);
+window.__handleAndroidBack = () => {
+  const courseFilterMenu = document.getElementById("courseFilterMenu");
+  const courseFilterBtn = document.getElementById("courseFilterBtn");
+  if (courseFilterMenu && !courseFilterMenu.hidden) {
+    courseFilterMenu.hidden = true;
+    if (courseFilterBtn) courseFilterBtn.setAttribute("aria-expanded", "false");
+    return true;
   }
 
-  if (!force && guard.failed_cred_hash && guard.failed_cred_hash === credHash) {
-    showAuthModalError(
-      `[הגנת נעילה] הסיסמה שהוזנה נדחתה בעבר על ידי Microsoft (${guard.failed_reason || "שגיאת אימות"}). כדי למנוע נעילת חשבון בטכניון, אנא עדכן את הסיסמה או לחץ על "כפה התחברות".`
-    );
-    return;
+  const compactSelectsRow = document.getElementById("compactSelectsRow");
+  const mobileFiltersToggleBtn = document.getElementById("mobileFiltersToggleBtn");
+  if (compactSelectsRow && compactSelectsRow.getAttribute("data-mobile-open") === "true") {
+    compactSelectsRow.setAttribute("data-mobile-open", "false");
+    if (mobileFiltersToggleBtn) mobileFiltersToggleBtn.setAttribute("aria-expanded", "false");
+    return true;
   }
 
-  const elapsedMs = Date.now() - (guard.last_sso_attempt_ts || 0);
-  if (!force && guard.last_sso_attempt_ts && elapsedMs < SSO_COOLDOWN_MS) {
-    const waitSec = Math.ceil((SSO_COOLDOWN_MS - elapsedMs) / 1000);
-    showAuthModalError(`נא להמתין ${waitSec} שניות בין ניסיונות התחברות כדי למנוע חסימת אבטחה (או לחץ על "כפה התחברות").`);
-    return;
-  }
-
-  saveJson(STORAGE_KEYS.GUARD, {
-    ...guard,
-    last_sso_attempt_ts: Date.now()
-  });
-
-  if (remember) {
-    saveJson(STORAGE_KEYS.CREDS, await encryptLocalCreds(email, password));
-  } else {
-    localStorage.removeItem(STORAGE_KEYS.CREDS);
-  }
-
-  state.userEmail = email;
-  const attemptId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  state.activeAttemptId = attemptId;
-  state.twoFaCountdownExpired = false;
-
-  const submitBtn = document.getElementById("submitAuthBtn");
-  const forceBtn = document.getElementById("forceAuthBtn");
-  submitBtn.disabled = true;
-  if (forceBtn) forceBtn.disabled = true;
-  document.getElementById("authModalError").setAttribute("data-visible", "false");
-  setAuthLoading(true, "מתחבר לשרתי הטכניון ומייצר בקשת אימות... נא להמתין");
-
-  let handledTerminalEvent = false;
-
-  try {
-    const cookies = loadJson(STORAGE_KEYS.COOKIES, []);
-    const userAgent = globalThis.navigator?.userAgent || "";
-    const resp = await fetch("/api/auth", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ attemptId, email, password, cookies, userAgent })
-    });
-
-    if (!resp.ok || !resp.body) {
-      throw new Error(`שגיאת שרת בהתחברות (${resp.status})`);
-    }
-
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const parts = buffer.split("\n\n");
-      buffer = parts.pop() || "";
-
-      for (const chunk of parts) {
-        const line = chunk.split("\n").find(l => l.startsWith("data: "));
-        if (!line) continue;
-        const event = JSON.parse(line.slice(6));
-
-        if (event.type === "STATUS" && event.message) {
-          setAuthLoading(true, event.message);
-        } else if (event.type === "2FA_REQUIRED") {
-          start2faCountdown(event.code || "אשר בנייד", event.timeoutSeconds || 40);
-        } else if (event.type === "OTP_REQUIRED") {
-          handledTerminalEvent = true;
-          clearSsoCooldownOnTimeout();
-          showAuthModalError(event.message || "לא ניתן היה להפעיל אימות מספר ב-Microsoft Authenticator.");
-          return;
-        } else if (event.type === "ERROR") {
-          handledTerminalEvent = true;
-          if (Array.isArray(event.partialCookies) && event.partialCookies.length > 0) {
-            saveJson(STORAGE_KEYS.COOKIES, event.partialCookies);
-          }
-          if (event.isCredentialError) {
-            saveJson(STORAGE_KEYS.GUARD, {
-              failed_cred_hash: credHash,
-              failed_at: new Date().toISOString(),
-              failed_reason: event.error,
-              last_sso_attempt_ts: Date.now()
-            });
-          } else {
-            clearSsoCooldownOnTimeout();
-          }
-          showAuthModalError(event.error || "שגיאה באימות מול הטכניון.");
-          return;
-        } else if (event.type === "SUCCESS") {
-          handledTerminalEvent = true;
-          await finalizeSuccessfulAuth(event.cookies || []);
-          return;
-        }
-      }
-    }
-
-    // If SSE stream closed cleanly (done: true) without a terminal event (common on iOS Safari app-switch), recover via polling
-    if (!handledTerminalEvent && state.activeAttemptId === attemptId) {
-      await tryRecoverMobileAuthAttempt(attemptId);
-    }
-  } catch {
-    // If stream dropped on mobile during app-switch to Authenticator, try recovery endpoint
-    if (!handledTerminalEvent && state.activeAttemptId === attemptId) {
-      await tryRecoverMobileAuthAttempt(attemptId);
-    }
-  } finally {
-    setAuthLoading(false);
-    submitBtn.disabled = false;
-    if (forceBtn) forceBtn.disabled = false;
-  }
-}
-
-async function finalizeSuccessfulAuth(newCookies) {
-  if (Array.isArray(newCookies) && newCookies.length > 0) {
-    saveJson(STORAGE_KEYS.COOKIES, newCookies);
-  }
-  localStorage.removeItem(STORAGE_KEYS.GUARD);
-  closeAuthModal();
-  await runSync();
-}
-
-let activeRecoveryAttemptId = null;
-
-async function tryRecoverMobileAuthAttempt(attemptId, opts = {}) {
-  if (!attemptId) return;
-  if (activeRecoveryAttemptId === attemptId) {
-    if (opts.onExhaustedShowTimeout) {
-      state.twoFaCountdownExpired = true;
-    }
-    return;
-  }
-  activeRecoveryAttemptId = attemptId;
-  const intervalMs = opts.intervalMs ?? 1500;
-  const maxAttempts = opts.maxAttempts ?? 8;
-
-  try {
-    for (let i = 0; i < maxAttempts; i++) {
-      const resp = await fetch(`/api/auth?attemptId=${encodeURIComponent(attemptId)}`);
-      if (!resp.ok) break;
-      const data = await resp.json();
-      if (data.status === "completed" && Array.isArray(data.cookies)) {
-        await finalizeSuccessfulAuth(data.cookies);
-        return;
-      }
-      if (data.status === "error" && data.error) {
-        if (Array.isArray(data.partialCookies) && data.partialCookies.length > 0) {
-          saveJson(STORAGE_KEYS.COOKIES, data.partialCookies);
-        }
-        clearSsoCooldownOnTimeout();
-        showAuthModalError(data.error);
-        return;
-      }
-      if (data.status !== "pending" && data.status !== "2fa_required") {
-        break;
-      }
-      await new Promise((r) => setTimeout(r, intervalMs));
-    }
-
-    if (opts.onExhaustedShowTimeout || state.twoFaCountdownExpired) {
-      clearSsoCooldownOnTimeout();
-      showAuthModalError(
-        "תם הזמן לאישור האימות הדו-שלבי (40 שניות) או שהחיבור נקטע במעבר לאפליקציה. אם כבר אישרת ב-Authenticator, לחץ על 'התחבר וסנכרן' לחידוש מיידי."
-      );
-    }
-  } catch {
-    if (opts.onExhaustedShowTimeout || state.twoFaCountdownExpired) {
-      clearSsoCooldownOnTimeout();
-      showAuthModalError(
-        "תם הזמן לאישור האימות הדו-שלבי (40 שניות) או שהחיבור נקטע במעבר לאפליקציה. אם כבר אישרת ב-Authenticator, לחץ על 'התחבר וסנכרן' לחידוש מיידי."
-      );
-    }
-  } finally {
-    if (activeRecoveryAttemptId === attemptId) {
-      activeRecoveryAttemptId = null;
-    }
-  }
-}
-
-window.__tryRecoverMobileAuthAttempt = tryRecoverMobileAuthAttempt;
+  return false;
+};
 
 // --- Event Listeners & Initialization ---
 
 function bindEvents() {
   document.getElementById("syncNowBtn").addEventListener("click", () => runSync());
   document.getElementById("themeToggleBtn").addEventListener("click", () => toggleTheme());
-  document.getElementById("openAuthModalBtn").addEventListener("click", () => openAuthModal({ autoSubmit: false }));
-  document.getElementById("closeAuthModalBtn").addEventListener("click", () => closeAuthModal());
-  document.getElementById("cancel2faBtn").addEventListener("click", () => closeAuthModal());
-  document.getElementById("authForm").addEventListener("submit", handleAuthSubmit);
-  document.getElementById("forceAuthBtn")?.addEventListener("click", handleForceAuthClick);
-
-  document.getElementById("copy2faCodeBtn").addEventListener("click", () => {
-    const code = document.getElementById("auth2faCodeBox").textContent.trim();
-    globalThis.navigator?.clipboard?.writeText?.(code);
+  document.getElementById("openAuthModalBtn").addEventListener("click", () => {
+    handleInteractiveAuth({ triggerSync: true });
   });
 
   // Status filter chips
@@ -1414,13 +1042,6 @@ function bindEvents() {
       state.courseSort[key] = curr;
       saveFilterPrefs();
       renderDashboard();
-    }
-  });
-
-  // Mobile App-Switch Recovery when returning from Microsoft Authenticator
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && state.activeAttemptId) {
-      tryRecoverMobileAuthAttempt(state.activeAttemptId);
     }
   });
 }

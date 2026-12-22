@@ -3,7 +3,6 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-  <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="theme-color" content="#0E1014" />
   <title>Jomaa — לוח מטלות הטכניון</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -159,7 +158,7 @@
           <span class="flap-char flap-char-lg">C</span>
         </div>
         <p class="empty-state-title">לחץ על "סנכרן עכשיו" כדי לטעון את המטלות מ-Moodle, WeBWorK ו-Gradescope.</p>
-        <p class="empty-state-sub">פרטי ההתחברות והעוגיות נשמרים בדפדפן שלך בלבד ואינם נשמרים בשום שרת.</p>
+        <p class="empty-state-sub">העוגיות ונתוני המטלות נשמרים במכשיר שלך בלבד ואינם נשמרים בשום שרת.</p>
       </div>
     </div>
   </main>
@@ -169,87 +168,6 @@
     <button type="button" class="undo-toast-btn" id="undoToastBtn">בטל</button>
   </div>
 
-  <!-- Login & 40-Second 2FA Modal -->
-  <div class="modal-backdrop" id="authModal" data-open="false">
-    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="authModalTitle">
-      <!-- View 1: Credentials Form -->
-      <div id="authCredentialsView">
-        <h2 class="modal-title" id="authModalTitle">התחברות לחשבון הטכניון</h2>
-        <p class="modal-desc">
-          הזן את כתובת האימייל והסיסמה שלך בטכניון. החיבור יישאר בתוקף לאורך זמן עד שתתבקש להתחבר מחדש בעתיד.
-        </p>
-
-        <div class="error-banner" id="authModalError" data-visible="false"></div>
-
-        <form id="authForm">
-          <div class="form-field">
-            <label for="techEmailInput">אימייל טכניון</label>
-            <input
-              type="email"
-              id="techEmailInput"
-              class="form-input mono-num ltr-input"
-              dir="ltr"
-              placeholder="user@campus.technion.ac.il"
-              autocomplete="username"
-              required
-            />
-          </div>
-
-          <div class="form-field">
-            <label for="techPasswordInput">סיסמה</label>
-            <input
-              type="password"
-              id="techPasswordInput"
-              class="form-input mono-num ltr-input"
-              dir="ltr"
-              autocomplete="current-password"
-              required
-            />
-          </div>
-
-          <label class="checkbox-row">
-            <input type="checkbox" id="rememberCredsCheckbox" checked />
-            <span>שמור פרטים בדפדפן זה לחידוש חיבור אוטומטי</span>
-          </label>
-
-          <div class="auth-loading-box" id="authLoadingBox" hidden role="status" aria-live="polite">
-            <span class="auth-spinner" aria-hidden="true"></span>
-            <span id="authLoadingText">מתחבר למערכת הטכניון וממתין למספר האימות...</span>
-          </div>
-
-          <div class="modal-actions-row">
-            <button type="button" class="btn btn-secondary" id="closeAuthModalBtn">ביטול</button>
-            <button type="button" class="btn btn-secondary" id="forceAuthBtn" title="עקוף הגנת נעילה והמתנה ונסה להתחבר מיד" hidden>כפה התחברות</button>
-            <button type="submit" class="btn btn-accent" id="submitAuthBtn">התחבר וסנכרן</button>
-          </div>
-        </form>
-      </div>
-
-      <!-- View 2: 40-Second 2FA Matching Number View -->
-      <div id="auth2faView" hidden class="auth-2fa-view">
-        <h2 class="modal-title">אישור כניסה ב-Microsoft Authenticator</h2>
-        <p class="modal-desc" id="auth2faDesc">
-          פתח את אפליקציית Microsoft Authenticator בטלפון ואשר את המספר הבא:
-        </p>
-        <div class="code-box" id="auth2faCodeBox">--</div>
-        <div class="copy-code-wrap">
-          <button type="button" class="btn btn-secondary" id="copy2faCodeBtn">העתק קוד</button>
-        </div>
-        <div class="countdown-track">
-          <div class="countdown-fill" id="auth2faCountdownFill"></div>
-        </div>
-        <p class="countdown-label">
-          זמן נותר לאישור: <span class="mono-num" id="auth2faTimerText">40s / 40s</span>
-        </p>
-        <button type="button" class="btn btn-secondary btn-full" id="cancel2faBtn">ביטול</button>
-      </div>
-    </div>
-  </div>
-
   <script type="module" src="./app.js"></script>
-  <script>
-    window.va = window.va || function () { (window.vaq = window.vaq || []).push(arguments); };
-  </script>
-  <script defer src="/_vercel/insights/script.js"></script>
 </body>
 </html>
