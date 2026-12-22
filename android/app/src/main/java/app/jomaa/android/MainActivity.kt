@@ -115,7 +115,7 @@ class MainActivity : AppCompatActivity() {
       setBackgroundColor(DARK_BG_COLOR)
     }
     statusBarSpacer = View(this).apply {
-      setBackgroundColor(DARK_BG_COLOR)
+      setBackgroundColor(HEADER_BAR_COLOR)
     }
     webView = WebView(this).apply {
       setBackgroundColor(DARK_BG_COLOR)
@@ -139,7 +139,7 @@ class MainActivity : AppCompatActivity() {
         bars.top
       )
       view.setPadding(bars.left, 0, bars.right, bars.bottom)
-      insets
+      WindowInsetsCompat.CONSUMED
     }
     applySystemBarsTheme("dark")
 
@@ -346,7 +346,7 @@ class MainActivity : AppCompatActivity() {
 
   private fun applySystemBarsTheme(theme: String) {
     val isLight = theme == "light"
-    statusBarSpacer.setBackgroundColor(if (isLight) HEADER_BAR_COLOR else DARK_BG_COLOR)
+    statusBarSpacer.setBackgroundColor(HEADER_BAR_COLOR)
     rootContainer.setBackgroundColor(if (isLight) LIGHT_PAGE_COLOR else DARK_BG_COLOR)
     webView.setBackgroundColor(if (isLight) LIGHT_PAGE_COLOR else DARK_BG_COLOR)
     WindowInsetsControllerCompat(window, window.decorView).apply {
