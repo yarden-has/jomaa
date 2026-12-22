@@ -29,7 +29,8 @@ let state = {
   hiddenTaskIds: new Set(),
   lastHiddenTaskId: null,
   undoToastTimer: null,
-  isSyncing: false
+  isSyncing: false,
+  isAuthenticating: false
 };
 
 const naturalTitleCollator = new Intl.Collator("he", {
@@ -658,10 +659,59 @@ function formatSyncError(err) {
   return err?.message || "אירעה שגיאה בעת הסנכרון.";
 }
 
+function setActionButtonsDisabled(disabled) {
+  const syncBtn = document.getElementById("syncNowBtn");
+  const authBtn = document.getElementById("openAuthModalBtn");
+  if (syncBtn) syncBtn.disabled = disabled;
+  if (authBtn) authBtn.disabled = disabled;
+}
+
+async function applyAuthSuccessResult(authRes, { triggerSync = true } = {}) {
+  if (authRes.cookiesCleared) {
+    saveJson(STORAGE_KEYS.COOKIES, authRes.cookies || []);
+    try {
+      localStorage.removeItem(STORAGE_KEYS.CAL_PROP);
+      localStorage.removeItem(STORAGE_KEYS.CACHE);
+    } catch {
+      // ignore
+    }
+    state.courses = [];
+    state.assignments = [];
+    state.fetchedAt = null;
+    state.userEmail = authRes.userLabel || "";
+  } else {
+    const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    const merged = mergeCookieJars(existingCookies, authRes.cookies || []);
+    saveJson(STORAGE_KEYS.COOKIES, merged);
+    if (authRes.userLabel) {
+      state.userEmail = authRes.userLabel;
+      const cached = loadJson(STORAGE_KEYS.CACHE, null);
+      if (cached && typeof cached === "object") {
+        saveJson(STORAGE_KEYS.CACHE, { ...cached, userEmail: state.userEmail });
+      }
+    }
+  }
+  updateHeaderStatus();
+
+  if (triggerSync) {
+    await runSync({ allowAuthPrompt: false });
+  }
+}
+
 async function handleInteractiveAuth({ clearCookies = false, triggerSync = true } = {}) {
+  if (state.isAuthenticating || state.isSyncing) return { status: "busy" };
+  state.isAuthenticating = true;
+  setActionButtonsDisabled(true);
   const bridge = getDefaultBridge();
   setErrorBanner(false);
-  const authRes = await bridge.openAuth({ clearCookies });
+
+  let authRes;
+  try {
+    authRes = await bridge.openAuth({ clearCookies });
+  } finally {
+    state.isAuthenticating = false;
+    setActionButtonsDisabled(false);
+  }
 
   if (!authRes || authRes.status === "cancelled") {
     return { status: "cancelled" };
@@ -672,36 +722,21 @@ async function handleInteractiveAuth({ clearCookies = false, triggerSync = true 
     return { status: "error" };
   }
 
-  const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
-  const merged = mergeCookieJars(existingCookies, authRes.cookies || []);
-  saveJson(STORAGE_KEYS.COOKIES, merged);
-
-  if (authRes.userLabel) {
-    state.userEmail = authRes.userLabel;
-    const cached = loadJson(STORAGE_KEYS.CACHE, null);
-    if (cached && typeof cached === "object") {
-      saveJson(STORAGE_KEYS.CACHE, { ...cached, userEmail: state.userEmail });
-    }
-  }
-  updateHeaderStatus();
-
-  if (triggerSync) {
-    await runSync({ allowAuthPrompt: false });
-  }
+  await applyAuthSuccessResult(authRes, { triggerSync });
   return { status: "success" };
 }
 
 async function runSync({ allowAuthPrompt = true } = {}) {
-  if (state.isSyncing) return;
+  if (state.isSyncing || state.isAuthenticating) return;
   state.isSyncing = true;
   setErrorBanner(false);
-  const syncBtn = document.getElementById("syncNowBtn");
-  syncBtn.disabled = true;
+  setActionButtonsDisabled(true);
 
   const bridge = getDefaultBridge();
   const fetchImpl = createNativeFetch(bridge);
   let cookies = loadJson(STORAGE_KEYS.COOKIES, []);
   const moodleCalProp = localStorage.getItem(STORAGE_KEYS.CAL_PROP) || "";
+  const previousAssignments = [...state.assignments];
   let shouldTriggerInteractiveAuth = false;
 
   try {
@@ -709,7 +744,7 @@ async function runSync({ allowAuthPrompt = true } = {}) {
     const moodleData = await executeMoodleSync({
       cookies,
       includeClosed: true,
-      email: state.userEmail,
+      email: state.userEmail.includes("@") ? state.userEmail : "",
       moodleCalProp,
       cachedCourses: state.courses,
       fetchImpl
@@ -736,7 +771,7 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       throw expiredErr;
     }
 
-    const hadCachedTasks = state.assignments.length > 0;
+    const hadCachedTasks = previousAssignments.length > 0;
     const wwLinks = moodleData.webworkLinks || [];
     const gsLinks = moodleData.gradescopeLinks || [];
 
@@ -746,36 +781,55 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       renderDashboard();
     }
 
-    const syncExternalLinks = async (syncFn, links) => {
-      if (!links.length) return [];
+    const syncExternalLinks = async (syncFn, links, sourceName) => {
+      if (!links.length) return { tasks: [], failedCount: 0 };
       const results = await Promise.all(
         links.map(async (link) => {
           try {
-            return await syncFn({ cookies, link, fetchImpl });
+            const res = await syncFn({ cookies, link, fetchImpl });
+            return { ok: true, link, res };
           } catch {
-            return { assignments: [], cookies: [] };
+            return { ok: false, link, res: { assignments: [], cookies: [] } };
           }
         })
       );
       const tasks = [];
       const seenTaskIds = new Set();
-      for (const res of results) {
-        if (Array.isArray(res?.assignments)) {
-          for (const t of res.assignments) {
-            if (isExcludedClientTask(t)) continue;
-            const tid = t?.id ? String(t.id) : "";
-            if (tid && seenTaskIds.has(tid)) continue;
-            if (tid) seenTaskIds.add(tid);
-            tasks.push(t);
+      let failedCount = 0;
+
+      const pushUnique = (t) => {
+        if (isExcludedClientTask(t)) return;
+        const tid = t?.id ? String(t.id) : "";
+        if (tid && seenTaskIds.has(tid)) return;
+        if (tid) seenTaskIds.add(tid);
+        tasks.push(t);
+      };
+
+      for (const item of results) {
+        if (item.ok) {
+          if (Array.isArray(item.res?.assignments)) {
+            for (const t of item.res.assignments) pushUnique(t);
+          }
+          if (Array.isArray(item.res?.cookies) && item.res.cookies.length > 0) {
+            cookies = mergeCookieJars(cookies, item.res.cookies);
+          }
+        } else {
+          failedCount += 1;
+          const linkCourseKey = String(item.link?.course_key || "");
+          for (const cachedTask of previousAssignments) {
+            if (
+              cachedTask.source === sourceName &&
+              (!linkCourseKey || String(cachedTask.course_key || "") === linkCourseKey)
+            ) {
+              pushUnique(cachedTask);
+            }
           }
         }
-        if (Array.isArray(res?.cookies) && res.cookies.length > 0) {
-          cookies = mergeCookieJars(cookies, res.cookies);
-        }
       }
-      return tasks;
+      return { tasks, failedCount };
     };
 
+    let partialWarning = "";
     if (wwLinks.length > 0 || gsLinks.length > 0) {
       const sourcesLabel = [
         wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
@@ -783,12 +837,15 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       ].filter(Boolean).join(" ו-");
       setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
 
-      const [wwTasks, gsTasks] = await Promise.all([
-        syncExternalLinks(executeWebworkSync, wwLinks),
-        syncExternalLinks(executeGradescopeSync, gsLinks)
+      const [wwRes, gsRes] = await Promise.all([
+        syncExternalLinks(executeWebworkSync, wwLinks, "WeBWorK"),
+        syncExternalLinks(executeGradescopeSync, gsLinks, "Gradescope")
       ]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
-      state.assignments = [...moodleTasks, ...wwTasks, ...gsTasks];
+      state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
+      if (wwRes.failedCount > 0 || gsRes.failedCount > 0) {
+        partialWarning = "חלק מהמטלות מ-WeBWorK/Gradescope לא עודכנו (מוצגים נתונים שמורים).";
+      }
     } else {
       state.assignments = [...moodleTasks];
     }
@@ -804,6 +861,9 @@ async function runSync({ allowAuthPrompt = true } = {}) {
     updateHeaderStatus();
     applyCoursePrefsToSelection();
     renderDashboard();
+    if (partialWarning) {
+      setErrorBanner(true, partialWarning);
+    }
   } catch (err) {
     if (err?.statusCode === 401 || err?.message === "SESSION_EXPIRED") {
       if (allowAuthPrompt) {
@@ -816,7 +876,7 @@ async function runSync({ allowAuthPrompt = true } = {}) {
     }
   } finally {
     setSyncBanner(false);
-    syncBtn.disabled = false;
+    setActionButtonsDisabled(false);
     state.isSyncing = false;
   }
 
@@ -1136,6 +1196,15 @@ function initApp() {
     updateHeaderStatus();
     applyCoursePrefsToSelection();
     renderDashboard();
+  }
+
+  const bridge = getDefaultBridge();
+  if (typeof bridge.consumePendingAuth === "function") {
+    bridge.consumePendingAuth().then((pending) => {
+      if (pending && pending.status === "success") {
+        applyAuthSuccessResult(pending, { triggerSync: true });
+      }
+    }).catch(() => {});
   }
 }
 

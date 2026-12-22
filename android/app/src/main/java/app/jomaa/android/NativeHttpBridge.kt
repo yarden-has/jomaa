@@ -5,25 +5,19 @@ import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.IOException
-import java.net.SocketTimeoutException
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class NativeHttpBridge(
   private val onOpenAuth: (requestId: String, clearCookies: Boolean) -> Unit,
+  private val onConsumePendingAuth: (requestId: String) -> Unit,
   private val onSetTheme: (theme: String) -> Unit
 ) : WebViewCompat.WebMessageListener {
 
-  private val manualClient: OkHttpClient = OkHttpClient.Builder()
+  private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
     .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .writeTimeout(20, TimeUnit.SECONDS)
@@ -31,10 +25,8 @@ class NativeHttpBridge(
     .followSslRedirects(false)
     .build()
 
-  private val followClient: OkHttpClient = manualClient.newBuilder()
-    .followRedirects(true)
-    .followSslRedirects(true)
-    .build()
+  private val executor = NativeHttpExecutor(okHttpClient)
+  private val workerPool = Executors.newCachedThreadPool()
 
   @Volatile
   private var attachedWebView: WebView? = null
@@ -71,6 +63,12 @@ class NativeHttpBridge(
           onOpenAuth(id, clearCookies)
         }
       }
+      "consume_pending_auth" -> {
+        val id = payload.optString("id")
+        if (id.isNotEmpty()) {
+          onConsumePendingAuth(id)
+        }
+      }
       "set_theme" -> {
         val theme = payload.optString("theme", "dark")
         onSetTheme(theme)
@@ -84,126 +82,56 @@ class NativeHttpBridge(
     replyProxy: JavaScriptReplyProxy
   ) {
     val id = payload.optString("id")
-    val url = payload.optString("url")
-    val method = payload.optString("method", "GET").uppercase()
-    val redirect = payload.optString("redirect", "follow")
     if (id.isEmpty()) return
 
-    if (!HostAllowlist.isAllowedOutboundUrl(url)) {
-      postReply(
-        view,
-        replyProxy,
-        JSONObject()
-          .put("type", "http_response")
-          .put("id", id)
-          .put("ok", false)
-          .put("status", 0)
-          .put("url", url)
-          .put("headers", JSONArray())
-          .put("body", "")
-          .put("errorCode", "DISALLOWED_HOST")
-          .put("error", "Outbound request blocked by host allowlist")
-      )
-      return
-    }
-
-    val requestBuilder = try {
-      Request.Builder().url(url)
-    } catch (e: IllegalArgumentException) {
-      postReply(
-        view,
-        replyProxy,
-        JSONObject()
-          .put("type", "http_response")
-          .put("id", id)
-          .put("ok", false)
-          .put("status", 0)
-          .put("url", url)
-          .put("headers", JSONArray())
-          .put("body", "")
-          .put("errorCode", "NETWORK_ERROR")
-          .put("error", e.message ?: "Invalid URL")
-      )
-      return
-    }
-
-    var contentTypeHeader: String? = null
+    val headersMap = LinkedHashMap<String, String>()
     val headersObj = payload.optJSONObject("headers")
     if (headersObj != null) {
       val keys = headersObj.keys()
       while (keys.hasNext()) {
         val name = keys.next()
-        val value = headersObj.optString(name, "")
-        if (name.equals("Content-Type", ignoreCase = true)) {
-          contentTypeHeader = value
-        }
-        requestBuilder.header(name, value)
+        headersMap[name] = headersObj.optString(name, "")
       }
     }
 
-    val needsBody = method == "POST" || method == "PUT" || method == "PATCH"
-    val hasExplicitBody = payload.has("body") && !payload.isNull("body")
-    val requestBody = when {
-      hasExplicitBody -> payload.optString("body", "").toRequestBody(contentTypeHeader?.toMediaTypeOrNull())
-      needsBody -> "".toRequestBody(contentTypeHeader?.toMediaTypeOrNull())
-      else -> null
+    val request = NativeHttpRequest(
+      url = payload.optString("url"),
+      method = payload.optString("method", "GET"),
+      headers = headersMap,
+      body = if (payload.has("body") && !payload.isNull("body")) payload.optString("body") else null,
+      redirect = payload.optString("redirect", "follow")
+    )
+
+    workerPool.execute {
+      val result = executor.execute(request)
+      val headersArray = JSONArray()
+      for ((k, v) in result.headers) {
+        headersArray.put(JSONArray().put(k).put(v))
+      }
+      val reply = JSONObject()
+        .put("type", "http_response")
+        .put("id", id)
+        .put("ok", result.ok)
+        .put("status", result.status)
+        .put("url", result.url)
+        .put("headers", headersArray)
+        .put("body", result.body)
+      if (!result.errorCode.isNullOrEmpty()) {
+        reply.put("errorCode", result.errorCode)
+        reply.put("error", result.error ?: result.errorCode)
+      }
+      postReply(view, replyProxy, reply)
     }
-    requestBuilder.method(method, requestBody)
-
-    val client = if (redirect == "manual") manualClient else followClient
-    client.newCall(requestBuilder.build()).enqueue(object : Callback {
-      override fun onFailure(call: Call, e: IOException) {
-        val code = if (e is SocketTimeoutException) "TIMEOUT" else "NETWORK_ERROR"
-        postReply(
-          view,
-          replyProxy,
-          JSONObject()
-            .put("type", "http_response")
-            .put("id", id)
-            .put("ok", false)
-            .put("status", 0)
-            .put("url", url)
-            .put("headers", JSONArray())
-            .put("body", "")
-            .put("errorCode", code)
-            .put("error", e.message ?: code)
-        )
-      }
-
-      override fun onResponse(call: Call, response: Response) {
-        response.use { resp ->
-          val headersArray = JSONArray()
-          val respHeaders = resp.headers
-          for (i in 0 until respHeaders.size) {
-            headersArray.put(JSONArray().put(respHeaders.name(i)).put(respHeaders.value(i)))
-          }
-          val bodyText = try {
-            resp.body?.string() ?: ""
-          } catch (_: IOException) {
-            ""
-          }
-          postReply(
-            view,
-            replyProxy,
-            JSONObject()
-              .put("type", "http_response")
-              .put("id", id)
-              .put("ok", resp.isSuccessful)
-              .put("status", resp.code)
-              .put("url", resp.request.url.toString())
-              .put("headers", headersArray)
-              .put("body", bodyText)
-          )
-        }
-      }
-    })
   }
+
+  fun hasActiveProxy(): Boolean = attachedWebView != null && latestReplyProxy != null
 
   fun deliverAuthResult(
     id: String,
     status: String,
     cookiesJson: String? = null,
     userLabel: String = "",
+    cookiesCleared: Boolean = false,
     error: String = ""
   ) {
     val view = attachedWebView ?: return
@@ -219,8 +147,14 @@ class NativeHttpBridge(
       .put("status", status)
       .put("cookies", cookiesArray)
       .put("userLabel", userLabel)
+      .put("cookiesCleared", cookiesCleared)
       .put("error", error)
     postReply(view, proxy, payload)
+  }
+
+  fun shutdown() {
+    okHttpClient.dispatcher.cancelAll()
+    workerPool.shutdownNow()
   }
 
   private fun postReply(view: WebView, replyProxy: JavaScriptReplyProxy, payload: JSONObject) {

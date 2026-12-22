@@ -92,11 +92,21 @@ function buildMockBridgeScript(config = {}) {
               userLabel: "Yarden"
             };
           }
+          if (state.mode === "switch_account") {
+            state.mode = "authenticated_second_user";
+            return {
+              status: "success",
+              cookies: [{ name: "MoodleSession", value: "user2_sess", domain: "moodle26.technion.ac.il", path: "/" }],
+              userLabel: "Second Student",
+              cookiesCleared: true
+            };
+          }
           state.mode = "authenticated";
           return {
             status: "success",
             cookies: [{ name: "MoodleSession", value: "valid_sess", domain: "moodle26.technion.ac.il", path: "/" }],
-            userLabel: "Yarden Cohen"
+            userLabel: "Yarden Cohen",
+            cookiesCleared: false
           };
         },
         async httpRequest({ url, method = "GET", headers = {}, body = undefined, redirect = "follow" }) {
@@ -111,6 +121,18 @@ function buildMockBridgeScript(config = {}) {
           const cookieHdr = headers.Cookie || headers.cookie || "";
 
           if (u.endsWith("/my/")) {
+            if (state.mode === "authenticated_second_user") {
+              if (!cookieHdr.includes("MoodleSession=user2_sess") || cookieHdr.includes("valid_sess")) {
+                throw new Error("Expected old cookies cleared on switch account: " + cookieHdr);
+              }
+              return {
+                ok: true,
+                status: 200,
+                url: "https://moodle26.technion.ac.il/my/",
+                headers: [],
+                body: '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk_u2"}};</script></body>'
+              };
+            }
             if (state.mode === "expired" || state.mode === "cancel_auth" || state.mode === "stay_expired" || !cookieHdr.includes("MoodleSession=valid_sess")) {
               return {
                 ok: true,
@@ -238,6 +260,11 @@ function buildMockBridgeScript(config = {}) {
           }
 
           if (u.includes("/mod/lti/launch.php?id=68545")) {
+            if (state.mode === "ww_fail") {
+              const err = new Error("WeBWorK timeout");
+              err.code = "TIMEOUT";
+              throw err;
+            }
             return {
               ok: true,
               status: 200,
@@ -415,6 +442,31 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
     await page.waitForFunction(() => !document.getElementById("syncNowBtn").disabled);
     assert.equal(await page.evaluate(() => window.__TEST_STATE__.authCalls.length), 1);
     assert.equal(await page.locator("#errorBanner").getAttribute("data-visible"), "true");
+
+    // 10b. Transient WeBWorK failure preserves cached WeBWorK tasks and shows warning banner (Important #11)
+    await page.evaluate(() => {
+      localStorage.setItem(
+        "technion_session_cookies_v1",
+        JSON.stringify([{ name: "MoodleSession", value: "valid_sess", domain: "moodle26.technion.ac.il", path: "/" }])
+      );
+      window.__TEST_STATE__.mode = "ww_fail";
+    });
+    await page.click("#syncNowBtn");
+    await page.waitForFunction(() => document.getElementById("errorBanner").getAttribute("data-visible") === "true");
+    await page.waitForFunction(() => !document.getElementById("syncNowBtn").disabled);
+    const textAfterWwFail = await page.locator("#coursesContainer").innerText();
+    assert.ok(textAfterWwFail.includes("HW2"), "Cached WeBWorK HW2 must be preserved on transient WeBWorK failure");
+    assert.equal(await page.locator("#errorBanner").getAttribute("data-visible"), "true");
+
+    // 10c. Switch Account (cookiesCleared: true) replaces old cookies & clears stale user cache (Important #5)
+    await page.evaluate(() => {
+      window.__TEST_STATE__.mode = "switch_account";
+      window.__TEST_STATE__.authCalls.length = 0;
+    });
+    await page.click("#openAuthModalBtn");
+    await page.waitForFunction(() => document.getElementById("userStatusText")?.textContent?.includes("Second Student"));
+    const storedCookiesAfterSwitch = await page.evaluate(() => JSON.parse(localStorage.getItem("technion_session_cookies_v1") || "[]"));
+    assert.ok(storedCookiesAfterSwitch.every((c) => c.value !== "valid_sess"), "Old session cookie must not remain after switch account");
 
     // 11. Reload restores cached tasks immediately
     await page.reload({ waitUntil: "domcontentloaded" });

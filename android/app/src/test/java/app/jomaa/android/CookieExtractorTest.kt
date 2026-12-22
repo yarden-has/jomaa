@@ -71,4 +71,17 @@ class CookieExtractorTest {
     assertEquals("/", first.getString("path"))
     assertEquals(-1L, first.getLong("expires"))
   }
+
+  @Test
+  fun deduplicatesParentDomainCookieReturnedOnSubdomain() {
+    val map = mapOf(
+      "https://gradescope.com/" to "_gradescope_session=shared_tok",
+      "https://www.gradescope.com/" to "_gradescope_session=shared_tok; www_only=1"
+    )
+    val extracted = CookieExtractor.extractAll(cookieProvider = { url -> map[url] })
+    val gsSessionCookies = extracted.filter { it.name == "_gradescope_session" }
+    assertEquals(1, gsSessionCookies.size)
+    assertEquals("gradescope.com", gsSessionCookies[0].domain)
+    assertEquals(1, extracted.count { it.name == "www_only" && it.domain == "www.gradescope.com" })
+  }
 }

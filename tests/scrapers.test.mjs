@@ -93,6 +93,14 @@ test("html parsers: sesskey, login_hint, ICS, course page, submission, LTI, WeBW
   assert.ok(hintedUrl.includes("login_hint=student%40campus.technion.ac.il"));
   assert.ok(!hintedUrl.includes("prompt="));
   assert.equal(applyMicrosoftLoginHint(hintedUrl, "student@campus.technion.ac.il"), null);
+  // Display names without '@' must never be sent as login_hint
+  assert.equal(
+    applyMicrosoftLoginHint(
+      "https://login.microsoftonline.com/f1502c4c-ee2e-411c-9715-c855f6753b84/oauth2/authorize?client_id=abc&prompt=login",
+      "Yarden Cohen"
+    ),
+    null
+  );
 
   const exportHtml = `<input type="text" id="calendarexporturl" value="https://moodle26.technion.ac.il/calendar/export_execute.php?userid=54321&amp;authtoken=deadbeef123456&amp;preset_what=all&amp;preset_time=recentupcoming" />`;
   assert.equal(extractMoodleCalendarExportProp(exportHtml), "userid=54321&authtoken=deadbeef123456");

@@ -60,6 +60,13 @@ object CookieExtractor {
     for ((url, domain) in domainTargets) {
       val raw = cookieProvider(url)
       for (cookie in parseCookieHeader(raw, domain)) {
+        val coveredByParent = deduped.values.any { existing ->
+          existing.name == cookie.name &&
+            existing.value == cookie.value &&
+            existing.path == cookie.path &&
+            cookie.domain.endsWith(".${existing.domain}")
+        }
+        if (coveredByParent) continue
         val key = "${cookie.domain}|${cookie.path}|${cookie.name}"
         deduped[key] = cookie
       }

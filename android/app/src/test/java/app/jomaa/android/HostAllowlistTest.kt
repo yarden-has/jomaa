@@ -53,4 +53,14 @@ class HostAllowlistTest {
     assertFalse(HostAllowlist.isSafeExternalBrowserUrl("intent://scan/#Intent;end"))
     assertFalse(HostAllowlist.isSafeExternalBrowserUrl(null))
   }
+
+  @Test
+  fun moodleLandingCheckEnforcesExactHostAndNonAuthPath() {
+    assertTrue(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il/my/"))
+    assertTrue(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il/"))
+    assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il/login/index.php"))
+    assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il/auth/oidc/"))
+    assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("https://moodle26.technion.ac.il.evil.com/my/"))
+    assertFalse(HostAllowlist.isMoodleAuthenticatedLandingUrl("http://moodle26.technion.ac.il/my/"))
+  }
 }

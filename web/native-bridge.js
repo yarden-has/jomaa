@@ -105,6 +105,7 @@ export function createNativeBridge(options = {}) {
         status: msg.status || "error",
         cookies: Array.isArray(msg.cookies) ? msg.cookies : [],
         userLabel: typeof msg.userLabel === "string" ? msg.userLabel : "",
+        cookiesCleared: Boolean(msg.cookiesCleared),
         error: typeof msg.error === "string" ? msg.error : ""
       });
     }
@@ -207,9 +208,28 @@ export function createNativeBridge(options = {}) {
     }
   }
 
+  function consumePendingAuth() {
+    if (!isNativeAvailable()) {
+      return Promise.resolve(null);
+    }
+    const id = nextId("pending-auth");
+    return new Promise((resolve) => {
+      pendingAuth.set(id, {
+        resolve: (res) => resolve(res?.status === "success" ? res : null)
+      });
+      try {
+        transport.postMessage(JSON.stringify({ type: "consume_pending_auth", id }));
+      } catch {
+        pendingAuth.delete(id);
+        resolve(null);
+      }
+    });
+  }
+
   return {
     httpRequest,
     openAuth,
+    consumePendingAuth,
     setTheme,
     isNativeAvailable
   };

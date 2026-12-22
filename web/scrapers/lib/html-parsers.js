@@ -35,7 +35,7 @@ export function extractMoodleSesskey(html) {
 export function applyMicrosoftLoginHint(urlStr, email) {
   if (!urlStr || !email) return null;
   const cleanEmail = String(email).trim();
-  if (!cleanEmail) return null;
+  if (!cleanEmail || !cleanEmail.includes("@")) return null;
   try {
     const u = new URL(urlStr);
     if (!u.hostname.toLowerCase().endsWith("login.microsoftonline.com")) {
