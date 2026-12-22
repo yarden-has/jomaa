@@ -1,0 +1,56 @@
+package app.jomaa.android
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class HostAllowlistTest {
+  @Test
+  fun allowsExpectedTechnionMicrosoftGradescopeAndTurnitinHttpsUrls() {
+    val allowed = listOf(
+      "https://moodle26.technion.ac.il/my/",
+      "https://technion.ac.il/",
+      "https://webwork.technion.ac.il/webwork2/01040012_2627a/",
+      "https://login.microsoftonline.com/common/oauth2/authorize",
+      "https://login.live.com/ppsecure/post.srf",
+      "https://account.microsoft.com/auth",
+      "https://www.gradescope.com/courses/777111",
+      "https://gradescope.com/courses/777111",
+      "https://lti.int.turnitin.com/launch/gs"
+    )
+    for (url in allowed) {
+      assertTrue("Expected allowed: $url", HostAllowlist.isAllowedOutboundUrl(url))
+    }
+  }
+
+  @Test
+  fun rejectsCleartextLookalikesUserinfoAndInvalidUrls() {
+    val blocked = listOf(
+      null,
+      "",
+      "   ",
+      "http://moodle26.technion.ac.il/my/",
+      "https://technion.ac.il.evil.com/my/",
+      "https://evil-technion.ac.il/my/",
+      "https://technion.ac.il@evil.com/my/",
+      "https://user:pass@moodle26.technion.ac.il/my/",
+      "javascript:alert(1)",
+      "file:///etc/passwd",
+      "not a url"
+    )
+    for (url in blocked) {
+      assertFalse("Expected blocked: $url", HostAllowlist.isAllowedOutboundUrl(url))
+    }
+  }
+
+  @Test
+  fun externalBrowserUrlCheckAllowsOnlyHttpAndHttpsNonAssetHosts() {
+    assertTrue(HostAllowlist.isSafeExternalBrowserUrl("https://moodle26.technion.ac.il/mod/assign/view.php?id=1"))
+    assertTrue(HostAllowlist.isSafeExternalBrowserUrl("http://example.com/resource"))
+    assertFalse(HostAllowlist.isSafeExternalBrowserUrl("https://appassets.androidplatform.net/web/index.html"))
+    assertFalse(HostAllowlist.isSafeExternalBrowserUrl("javascript:alert(1)"))
+    assertFalse(HostAllowlist.isSafeExternalBrowserUrl("file:///data/data/app.jomaa.android/files/x"))
+    assertFalse(HostAllowlist.isSafeExternalBrowserUrl("intent://scan/#Intent;end"))
+    assertFalse(HostAllowlist.isSafeExternalBrowserUrl(null))
+  }
+}
