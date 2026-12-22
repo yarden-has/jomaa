@@ -5,6 +5,7 @@ import android.webkit.WebView
 import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebMessageCompat
 import androidx.webkit.WebViewCompat
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -18,6 +19,12 @@ class NativeHttpBridge(
 ) : WebViewCompat.WebMessageListener {
 
   private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    .dispatcher(
+      Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 10
+      }
+    )
     .connectTimeout(20, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .writeTimeout(20, TimeUnit.SECONDS)
@@ -132,6 +139,7 @@ class NativeHttpBridge(
     cookiesJson: String? = null,
     userLabel: String = "",
     cookiesCleared: Boolean = false,
+    sesskey: String = "",
     error: String = ""
   ) {
     val view = attachedWebView ?: return
@@ -148,6 +156,7 @@ class NativeHttpBridge(
       .put("cookies", cookiesArray)
       .put("userLabel", userLabel)
       .put("cookiesCleared", cookiesCleared)
+      .put("sesskey", sesskey)
       .put("error", error)
     postReply(view, proxy, payload)
   }

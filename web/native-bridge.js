@@ -106,6 +106,7 @@ export function createNativeBridge(options = {}) {
         cookies: Array.isArray(msg.cookies) ? msg.cookies : [],
         userLabel: typeof msg.userLabel === "string" ? msg.userLabel : "",
         cookiesCleared: Boolean(msg.cookiesCleared),
+        sesskey: typeof msg.sesskey === "string" ? msg.sesskey : "",
         error: typeof msg.error === "string" ? msg.error : ""
       });
     }

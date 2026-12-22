@@ -1055,3 +1055,256 @@ test("executeMoodleSync deduplicates Gradescope links per course preferring LTI 
   assert.equal(res.gradescopeLinks[0].type, "lti");
   assert.equal(res.gradescopeLinks[0].launch_url, "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123");
 });
+
+test("faster sync Task 1: initialSesskey skips GET /my/ and falls back cleanly if stale", async () => {
+  const seenUrls = [];
+  const resFast = await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    initialSesskey: "sk_fast_123",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      seenUrls.push(u);
+      if (u.includes("core_calendar_get_action_events_by_timesort")) {
+        assert.ok(u.includes("sesskey=sk_fast_123"));
+        return { json: async () => [{ error: false, data: { events: [] } }] };
+      }
+      if (u.includes("core_course_get_enrolled_courses_by_timeline_classification")) {
+        return { json: async () => [{ error: false, data: { courses: [] } }] };
+      }
+      if (u.endsWith("/calendar/export.php")) {
+        return { text: async () => "" };
+      }
+      throw new Error(`Unexpected URL: ${u}`);
+    },
+    nowTs: 1794000000
+  });
+  assert.ok(seenUrls.every((u) => !u.endsWith("/my/")), `Should skip /my/, got: ${seenUrls}`);
+  assert.deepEqual(resFast.courses, []);
+
+  // Fallback when initialSesskey is rejected by Moodle AJAX
+  const fallbackUrls = [];
+  const resFallback = await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    initialSesskey: "sk_stale",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      fallbackUrls.push(u);
+      if (u.includes("sesskey=sk_stale")) {
+        return {
+          json: async () => [{ error: true, exception: { errorcode: "invalidsesskey", message: "Invalid sesskey" } }]
+        };
+      }
+      if (u.endsWith("/my/")) {
+        return {
+          url: u,
+          headers: { getSetCookie: () => [] },
+          text: async () => '<body class="loggedin"><script>window.M={cfg:{sesskey:"sk_fresh"}};</script></body>'
+        };
+      }
+      if (u.includes("sesskey=sk_fresh") && u.includes("core_calendar")) {
+        return { json: async () => [{ error: false, data: { events: [] } }] };
+      }
+      if (u.includes("sesskey=sk_fresh") && u.includes("core_course")) {
+        return { json: async () => [{ error: false, data: { courses: [] } }] };
+      }
+      return { text: async () => "" };
+    },
+    nowTs: 1794000000
+  });
+  assert.ok(fallbackUrls.some((u) => u.endsWith("/my/")), "Must fall back to /my/ when initialSesskey fails");
+  assert.deepEqual(resFallback.courses, []);
+});
+
+test("faster sync Task 2: fetches 6 course pages in a single parallel batch", async () => {
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const courses = Array.from({ length: 6 }, (_, i) => ({
+    id: 700 + i,
+    fullname: `Course ${i} - 0104000${i}`,
+    viewurl: `https://moodle26.technion.ac.il/course/view.php?id=${700 + i}`
+  }));
+
+  await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    initialSesskey: "sk_batch",
+    moodleCalProp: "userid=1&authtoken=abc",
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("core_calendar")) return { json: async () => [{ error: false, data: { events: [] } }] };
+      if (u.includes("core_course")) return { json: async () => [{ error: false, data: { courses } }] };
+      if (u.includes("/course/view.php")) {
+        inFlight += 1;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        await new Promise((r) => setTimeout(r, 15));
+        inFlight -= 1;
+        return { text: async () => "<ul></ul>" };
+      }
+      return { text: async () => "" };
+    },
+    nowTs: 1794000000
+  });
+
+  assert.equal(maxInFlight, 6, `Expected all 6 courses fetched concurrently, got maxInFlight=${maxInFlight}`);
+});
+
+test("faster sync Task 3: skips Phase 4 status checks for already-completed tasks", async () => {
+  const nowTs = 1794000000;
+  const fetchedStatusIds = [];
+  const res = await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    initialSesskey: "sk_skip",
+    moodleCalProp: "userid=1&authtoken=abc",
+    cachedAssignments: [
+      {
+        id: "moodle:1001",
+        source: "Moodle",
+        completed: true,
+        due_timestamp: nowTs + 86400,
+        progress_text: "הושלם (הוגש)"
+      }
+    ],
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("core_calendar")) {
+        return {
+          json: async () => [
+            {
+              error: false,
+              data: {
+                events: [
+                  {
+                    id: 1,
+                    modulename: "assign",
+                    name: "HW1",
+                    activityname: "HW1",
+                    timesort: nowTs + 86400,
+                    overdue: false,
+                    course: { id: 601, fullname: "Course - 01040012" },
+                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=1001" }
+                  },
+                  {
+                    id: 2,
+                    modulename: "assign",
+                    name: "HW2",
+                    activityname: "HW2",
+                    timesort: nowTs + 86400 * 2,
+                    overdue: false,
+                    course: { id: 601, fullname: "Course - 01040012" },
+                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=1002" }
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (u.includes("core_course")) return { json: async () => [{ error: false, data: { courses: [] } }] };
+      if (u.includes("/mod/assign/view.php")) {
+        fetchedStatusIds.push(u);
+        return { text: async () => "<div>Not submitted</div>" };
+      }
+      return { text: async () => "" };
+    },
+    nowTs
+  });
+
+  assert.deepEqual(fetchedStatusIds, ["https://moodle26.technion.ac.il/mod/assign/view.php?id=1002"]);
+  const hw1 = res.assignments.find((t) => t.id === "moodle:1001");
+  assert.equal(hw1.completed, true);
+  assert.equal(hw1.progress_text, "הושלם (הוגש)");
+});
+
+test("faster sync Task 4 & Task 5: caches LTI probes (7-day TTL) and fires onExternalLinksReady before Phase 4", async () => {
+  const nowTs = 1794000000;
+  const eventsOrder = [];
+  const probedUrls = [];
+
+  const res = await executeMoodleSync({
+    cookies: [{ name: "MoodleSession", value: "s1", domain: "moodle26.technion.ac.il", path: "/" }],
+    initialSesskey: "sk_lti",
+    moodleCalProp: "userid=1&authtoken=abc",
+    ltiProbeCache: {
+      "8001": { kind: "other", checkedAt: nowTs - 3600 }, // fresh other -> skip probe
+      "8002": { kind: "webwork", checkedAt: nowTs - 3600 }, // fresh webwork -> use without probing
+      "8003": { kind: "other", checkedAt: nowTs - 8 * 86400 } // expired (>7d) -> must re-probe
+    },
+    onExternalLinksReady: ({ webworkLinks, gradescopeLinks }) => {
+      eventsOrder.push(`external_ready:ww=${webworkLinks.length}:gs=${gradescopeLinks.length}`);
+    },
+    fetchImpl: async (url) => {
+      const u = String(url);
+      if (u.includes("core_calendar")) {
+        return {
+          json: async () => [
+            {
+              error: false,
+              data: {
+                events: [
+                  {
+                    id: 9,
+                    modulename: "assign",
+                    name: "HW9",
+                    activityname: "HW9",
+                    timesort: nowTs + 86400,
+                    overdue: false,
+                    course: { id: 601, fullname: "Course - 01040012" },
+                    action: { actionable: true, url: "https://moodle26.technion.ac.il/mod/assign/view.php?id=9009" }
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (u.includes("core_course")) {
+        return {
+          json: async () => [
+            {
+              error: false,
+              data: {
+                courses: [
+                  {
+                    id: 601,
+                    fullname: "Course - 01040012",
+                    viewurl: "https://moodle26.technion.ac.il/course/view.php?id=601"
+                  }
+                ]
+              }
+            }
+          ]
+        };
+      }
+      if (u.includes("/course/view.php?id=601")) {
+        return {
+          text: async () => `
+            <ul>
+              <li class="activity"><a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=8001"><span class="instancename">Panopto</span></a></li>
+              <li class="activity"><a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=8002"><span class="instancename">שיעורי בית</span></a></li>
+              <li class="activity"><a href="https://moodle26.technion.ac.il/mod/lti/view.php?id=8003"><span class="instancename">הגשות</span></a></li>
+            </ul>
+          `
+        };
+      }
+      if (u.includes("/mod/lti/launch.php")) {
+        probedUrls.push(u);
+        return {
+          url: u,
+          text: async () => '<form action="https://www.gradescope.com/lti/v1_3/login"></form>'
+        };
+      }
+      if (u.includes("/mod/assign/view.php?id=9009")) {
+        eventsOrder.push("phase4_status_check");
+        return { text: async () => "<div>Open</div>" };
+      }
+      return { text: async () => "" };
+    },
+    nowTs
+  });
+
+  assert.deepEqual(probedUrls, ["https://moodle26.technion.ac.il/mod/lti/launch.php?id=8003"]);
+  assert.equal(res.webworkLinks.length, 1);
+  assert.equal(res.gradescopeLinks.length, 1);
+  assert.equal(res.ltiProbeCache["8003"].kind, "gradescope");
+  assert.equal(eventsOrder[0], "external_ready:ww=1:gs=1");
+  assert.equal(eventsOrder[1], "phase4_status_check");
+});

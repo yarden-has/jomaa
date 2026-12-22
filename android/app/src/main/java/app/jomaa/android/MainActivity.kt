@@ -39,7 +39,15 @@ class MainActivity : AppCompatActivity() {
     private const val KEY_COOKIES_JSON = "cookies_json"
     private const val KEY_USER_LABEL = "user_label"
     private const val KEY_COOKIES_CLEARED = "cookies_cleared"
+    private const val KEY_SESSKEY = "sesskey"
   }
+
+  private data class PendingAuthHandoff(
+    val cookiesJson: String,
+    val userLabel: String,
+    val cookiesCleared: Boolean,
+    val sesskey: String
+  )
 
   private lateinit var rootContainer: LinearLayout
   private lateinit var statusBarSpacer: View
@@ -58,6 +66,7 @@ class MainActivity : AppCompatActivity() {
       val cookiesJson = result.data?.getStringExtra(AuthActivity.EXTRA_COOKIES_JSON) ?: "[]"
       val userLabel = result.data?.getStringExtra(AuthActivity.EXTRA_USER_LABEL) ?: ""
       val cookiesCleared = result.data?.getBooleanExtra(AuthActivity.EXTRA_COOKIES_CLEARED, false) ?: false
+      val sesskey = result.data?.getStringExtra(AuthActivity.EXTRA_SESSKEY) ?: ""
 
       val activeBridge = bridge
       if (reqId != null && activeBridge != null && activeBridge.hasActiveProxy()) {
@@ -66,10 +75,11 @@ class MainActivity : AppCompatActivity() {
           status = "success",
           cookiesJson = cookiesJson,
           userLabel = userLabel,
-          cookiesCleared = cookiesCleared
+          cookiesCleared = cookiesCleared,
+          sesskey = sesskey
         )
       } else {
-        savePendingAuthHandoff(cookiesJson, userLabel, cookiesCleared)
+        savePendingAuthHandoff(cookiesJson, userLabel, cookiesCleared, sesskey)
       }
     } else if (reqId != null) {
       bridge?.deliverAuthResult(id = reqId, status = "cancelled")
@@ -144,9 +154,10 @@ class MainActivity : AppCompatActivity() {
             bridge?.deliverAuthResult(
               id = requestId,
               status = "success",
-              cookiesJson = pending.first,
-              userLabel = pending.second,
-              cookiesCleared = pending.third
+              cookiesJson = pending.cookiesJson,
+              userLabel = pending.userLabel,
+              cookiesCleared = pending.cookiesCleared,
+              sesskey = pending.sesskey
             )
           } else {
             bridge?.deliverAuthResult(id = requestId, status = "none")
@@ -238,23 +249,30 @@ class MainActivity : AppCompatActivity() {
     setContentView(msg)
   }
 
-  private fun savePendingAuthHandoff(cookiesJson: String, userLabel: String, cookiesCleared: Boolean) {
+  private fun savePendingAuthHandoff(
+    cookiesJson: String,
+    userLabel: String,
+    cookiesCleared: Boolean,
+    sesskey: String
+  ) {
     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
       .putBoolean(KEY_HAS_PENDING, true)
       .putString(KEY_COOKIES_JSON, cookiesJson)
       .putString(KEY_USER_LABEL, userLabel)
       .putBoolean(KEY_COOKIES_CLEARED, cookiesCleared)
+      .putString(KEY_SESSKEY, sesskey)
       .apply()
   }
 
-  private fun consumePendingAuthHandoff(): Triple<String, String, Boolean>? {
+  private fun consumePendingAuthHandoff(): PendingAuthHandoff? {
     val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     if (!prefs.getBoolean(KEY_HAS_PENDING, false)) return null
     val cookiesJson = prefs.getString(KEY_COOKIES_JSON, "[]") ?: "[]"
     val userLabel = prefs.getString(KEY_USER_LABEL, "") ?: ""
     val cookiesCleared = prefs.getBoolean(KEY_COOKIES_CLEARED, false)
+    val sesskey = prefs.getString(KEY_SESSKEY, "") ?: ""
     prefs.edit().clear().apply()
-    return Triple(cookiesJson, userLabel, cookiesCleared)
+    return PendingAuthHandoff(cookiesJson, userLabel, cookiesCleared, sesskey)
   }
 
   private fun applySystemBarsTheme(theme: String) {

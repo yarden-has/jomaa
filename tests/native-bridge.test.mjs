@@ -140,13 +140,15 @@ test("openAuth resolves success, cancelled, and error results and ignores malfor
     status: "success",
     cookies: [{ name: "MoodleSession", value: "v1", domain: "moodle26.technion.ac.il", path: "/" }],
     userLabel: "Yarden",
-    cookiesCleared: true
+    cookiesCleared: true,
+    sesskey: "sk_from_auth"
   });
   const res1 = await pSuccess;
   assert.equal(res1.status, "success");
   assert.equal(res1.userLabel, "Yarden");
   assert.equal(res1.cookies.length, 1);
   assert.equal(res1.cookiesCleared, true);
+  assert.equal(res1.sesskey, "sk_from_auth");
 
   const pCancel = bridge.openAuth();
   transport.emitFromNative({ type: "auth_result", id: sent[1].id, status: "cancelled" });

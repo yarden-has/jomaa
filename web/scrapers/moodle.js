@@ -196,6 +196,13 @@ export async function fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, s
   }
 }
 
+const LTI_PROBE_TTL_SECONDS = 7 * 86400;
+
+function extractCmidFromUrl(url) {
+  const m = String(url || "").match(/[?&]id=(\d+)/);
+  return m ? m[1] : "";
+}
+
 function dedupeToolLinksByCourse(links = []) {
   const byCourse = new Map();
   for (const link of links) {
@@ -217,93 +224,142 @@ export async function executeMoodleSync({
   email = "",
   moodleCalProp = "",
   cachedCourses = [],
+  cachedAssignments = [],
+  ltiProbeCache = {},
+  initialSesskey = "",
+  onExternalLinksReady = null,
   fetchImpl = globalThis.fetch,
   nowTs = Math.floor(Date.now() / 1000)
 }) {
   const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
   let activeCalProp = String(moodleCalProp || "").trim();
+  const timesortFrom = nowTs - (includeClosed ? 14 * 86400 : 86400);
 
-  // 1. Verify Moodle session on /my/ and extract sesskey
-  const myUrl = `${cleanMoodleUrl}/my/`;
-  const myResp = await fetchImpl(myUrl, {
-    method: "GET",
-    headers: {
-      "Cookie": serializeCookieHeader(cookieJar, myUrl)
-    },
-    redirect: "follow"
-  });
-  cookieJar = mergeCookieJars(cookieJar, extractSetCookies(myResp, myUrl));
-  const finalMyUrl = myResp.url || myUrl;
-  const myHtml = await myResp.text();
-
-  const isRedirectedToAuth =
-    finalMyUrl.includes("/login/") ||
-    finalMyUrl.includes("/auth/oidc/") ||
-    finalMyUrl.includes("login.microsoftonline.com");
-
-  let sesskey = !isRedirectedToAuth ? extractMoodleSesskey(myHtml) : null;
-
-  // 1b. Fast Path #1: If MoodleSession expired, try pure-fetch silent OIDC refresh using saved Microsoft cookies
-  if (!sesskey && cookieJar.length > 0) {
-    const refreshed = await trySilentOidcRefresh({
-      fetchImpl,
-      moodleUrl: cleanMoodleUrl,
-      cookies: cookieJar,
-      email
+  const resolveSesskeyViaMy = async () => {
+    // 1. Verify Moodle session on /my/ and extract sesskey
+    const myUrl = `${cleanMoodleUrl}/my/`;
+    const myResp = await fetchImpl(myUrl, {
+      method: "GET",
+      headers: {
+        "Cookie": serializeCookieHeader(cookieJar, myUrl)
+      },
+      redirect: "follow"
     });
-    if (refreshed.ok && refreshed.sesskey) {
-      cookieJar = refreshed.cookies;
-      sesskey = refreshed.sesskey;
-    }
-  }
+    cookieJar = mergeCookieJars(cookieJar, extractSetCookies(myResp, myResp.url || myUrl));
+    const finalMyUrl = myResp.url || myUrl;
+    const myHtml = await myResp.text();
 
-  // 1c. Fast Path #2 (Technion++ iCal export_execute.php): If session & silent OIDC both expired, fetch iCal feed
-  if (!sesskey) {
-    if (activeCalProp) {
-      try {
-        const icsUrl = `${cleanMoodleUrl}/calendar/export_execute.php?preset_what=all&preset_time=recentupcoming&${activeCalProp}`;
-        const icsResp = await fetchImpl(icsUrl, { method: "GET" });
-        const icsText = icsResp && typeof icsResp.text === "function" ? await icsResp.text() : "";
-        if (icsText && icsText.includes("BEGIN:VCALENDAR") && icsText.trim() !== "Invalid authentication") {
-          const icsAssignments = parseMoodleIcsCalendar(icsText, cachedCourses, cleanMoodleUrl, nowTs);
-          return {
-            courses: Array.isArray(cachedCourses) ? cachedCourses : [],
-            assignments: filterExcludedTasks(icsAssignments),
-            webworkLinks: [],
-            gradescopeLinks: [],
-            cookies: cookieJar,
-            moodleCalProp: activeCalProp,
-            authExpired: true
-          };
-        }
-      } catch {
-        // Ignore iCal fallback error and throw SESSION_EXPIRED below
+    const isRedirectedToAuth =
+      finalMyUrl.includes("/login/") ||
+      finalMyUrl.includes("/auth/oidc/") ||
+      finalMyUrl.includes("login.microsoftonline.com");
+
+    let resolvedKey = !isRedirectedToAuth ? extractMoodleSesskey(myHtml) : null;
+
+    // 1b. Fast Path #1: If MoodleSession expired, try pure-fetch silent OIDC refresh using saved Microsoft cookies
+    if (!resolvedKey && cookieJar.length > 0) {
+      const refreshed = await trySilentOidcRefresh({
+        fetchImpl,
+        moodleUrl: cleanMoodleUrl,
+        cookies: cookieJar,
+        email
+      });
+      if (refreshed.ok && refreshed.sesskey) {
+        cookieJar = refreshed.cookies;
+        resolvedKey = refreshed.sesskey;
       }
     }
 
-    const err = new Error("SESSION_EXPIRED");
-    err.statusCode = 401;
-    throw err;
+    // 1c. Fast Path #2 (Technion++ iCal export_execute.php): If session & silent OIDC both expired, fetch iCal feed
+    if (!resolvedKey) {
+      if (activeCalProp) {
+        try {
+          const icsUrl = `${cleanMoodleUrl}/calendar/export_execute.php?preset_what=all&preset_time=recentupcoming&${activeCalProp}`;
+          const icsResp = await fetchImpl(icsUrl, { method: "GET" });
+          const icsText = icsResp && typeof icsResp.text === "function" ? await icsResp.text() : "";
+          if (icsText && icsText.includes("BEGIN:VCALENDAR") && icsText.trim() !== "Invalid authentication") {
+            const icsAssignments = parseMoodleIcsCalendar(icsText, cachedCourses, cleanMoodleUrl, nowTs);
+            return {
+              icalFallback: {
+                courses: Array.isArray(cachedCourses) ? cachedCourses : [],
+                assignments: filterExcludedTasks(icsAssignments),
+                webworkLinks: [],
+                gradescopeLinks: [],
+                cookies: cookieJar,
+                moodleCalProp: activeCalProp,
+                ltiProbeCache,
+                authExpired: true
+              }
+            };
+          }
+        } catch {
+          // Ignore iCal fallback error and throw SESSION_EXPIRED below
+        }
+      }
+
+      const err = new Error("SESSION_EXPIRED");
+      err.statusCode = 401;
+      throw err;
+    }
+
+    return { sesskey: resolvedKey };
+  };
+
+  let sesskey = String(initialSesskey || "").trim();
+  let eventsData = null;
+  let coursesData = null;
+  let fetchedCalProp = "";
+
+  // 2. Fetch Timeline Action Events, Enrolled Courses, and (if missing) Calendar Export Token in parallel.
+  //    If initialSesskey was supplied, try AJAX directly first; fall back to GET /my/ if Moodle rejects the sesskey.
+  if (sesskey) {
+    try {
+      [eventsData, coursesData, fetchedCalProp] = await Promise.all([
+        callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_calendar_get_action_events_by_timesort", {
+          timesortfrom: timesortFrom,
+          limitnum: 50
+        }),
+        callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_course_get_enrolled_courses_by_timeline_classification", {
+          offset: 0,
+          limit: 100,
+          classification: "inprogress",
+          sort: "fullname"
+        }),
+        activeCalProp
+          ? Promise.resolve(activeCalProp)
+          : fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar)
+      ]);
+    } catch {
+      sesskey = "";
+      eventsData = null;
+      coursesData = null;
+    }
   }
 
-  // 2. Fetch Timeline Action Events, Enrolled Courses, and (if missing) Calendar Export Token in parallel
-  const timesortFrom = nowTs - (includeClosed ? 14 * 86400 : 86400);
-  const [eventsData, coursesData, fetchedCalProp] = await Promise.all([
-    callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_calendar_get_action_events_by_timesort", {
-      timesortfrom: timesortFrom,
-      limitnum: 50
-    }).catch(() => ({ events: [] })),
-    callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_course_get_enrolled_courses_by_timeline_classification", {
-      offset: 0,
-      limit: 100,
-      classification: "inprogress",
-      sort: "fullname"
-    }).catch(() => ({ courses: [] })),
-    activeCalProp
-      ? Promise.resolve(activeCalProp)
-      : fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar)
-  ]);
+  if (!sesskey) {
+    const resolved = await resolveSesskeyViaMy();
+    if (resolved.icalFallback) {
+      return resolved.icalFallback;
+    }
+    sesskey = resolved.sesskey;
+
+    [eventsData, coursesData, fetchedCalProp] = await Promise.all([
+      callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_calendar_get_action_events_by_timesort", {
+        timesortfrom: timesortFrom,
+        limitnum: 50
+      }).catch(() => ({ events: [] })),
+      callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_course_get_enrolled_courses_by_timeline_classification", {
+        offset: 0,
+        limit: 100,
+        classification: "inprogress",
+        sort: "fullname"
+      }).catch(() => ({ courses: [] })),
+      activeCalProp
+        ? Promise.resolve(activeCalProp)
+        : fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar)
+    ]);
+  }
 
   if (fetchedCalProp) {
     activeCalProp = fetchedCalProp;
@@ -368,13 +424,13 @@ export async function executeMoodleSync({
     }
   }
 
-  // 3. Scan active course pages in batches of 3 to extract Start Dates (נפתח:), WeBWorK/Gradescope links, and extra assignments
+  // 3. Scan active course pages in batches of 6 to extract Start Dates (נפתח:), WeBWorK/Gradescope links, and extra assignments
   const webworkLinks = [];
   const gradescopeLinks = [];
   const ltiCandidatesByCourse = new Map();
   const seenWwUrls = new Set();
   const seenGsUrls = new Set();
-  const batchSize = 3;
+  const batchSize = 6;
 
   for (let i = 0; i < courses.length; i += batchSize) {
     const batch = courses.slice(i, i + batchSize);
@@ -456,7 +512,16 @@ export async function executeMoodleSync({
     }
   }
 
-  // 3b. Probe unmatched LTI activities for courses missing a Gradescope or WeBWorK link
+  // 3b. Probe unmatched LTI activities for courses missing a Gradescope or WeBWorK link (with 7-day cmid cache)
+  const nextLtiProbeCache = {};
+  if (ltiProbeCache && typeof ltiProbeCache === "object") {
+    for (const [k, entry] of Object.entries(ltiProbeCache)) {
+      if (entry && typeof entry === "object" && typeof entry.checkedAt === "number" && (nowTs - entry.checkedAt) < LTI_PROBE_TTL_SECONDS) {
+        nextLtiProbeCache[String(k)] = entry;
+      }
+    }
+  }
+
   const coursesWithGs = new Set(gradescopeLinks.map(l => String(l.course_id || l.course_key || "")));
   const coursesWithWw = new Set(webworkLinks.map(l => String(l.course_id || l.course_key || "")));
   const probeTasks = [];
@@ -469,6 +534,24 @@ export async function executeMoodleSync({
       let foundWw = !needsWw;
       for (const cand of candidates) {
         if (foundGs && foundWw) break;
+        const cmid = extractCmidFromUrl(cand.url || cand.launch_url);
+        const cachedProbe = cmid ? nextLtiProbeCache[cmid] : null;
+        if (cachedProbe) {
+          if (cachedProbe.kind === "gradescope" && !foundGs) {
+            if (!seenGsUrls.has(cand.url)) {
+              seenGsUrls.add(cand.url);
+              gradescopeLinks.push(cand);
+            }
+            foundGs = true;
+          } else if (cachedProbe.kind === "webwork" && !foundWw) {
+            if (!seenWwUrls.has(cand.url)) {
+              seenWwUrls.add(cand.url);
+              webworkLinks.push(cand);
+            }
+            foundWw = true;
+          }
+          continue;
+        }
         try {
           const resp = await fetchImpl(cand.launch_url, {
             method: "GET",
@@ -476,18 +559,28 @@ export async function executeMoodleSync({
           });
           const lhtml = await resp.text();
           const probeBlob = `${lhtml}\n${resp.url || ""}`;
-          if (!foundGs && /lti\.int\.turnitin\.com\/launch\/gs|gradescope\.com/i.test(probeBlob)) {
-            if (!seenGsUrls.has(cand.url)) {
-              seenGsUrls.add(cand.url);
-              gradescopeLinks.push(cand);
+          let detectedKind = "other";
+          if (/lti\.int\.turnitin\.com\/launch\/gs|gradescope\.com/i.test(probeBlob)) {
+            detectedKind = "gradescope";
+            if (!foundGs) {
+              if (!seenGsUrls.has(cand.url)) {
+                seenGsUrls.add(cand.url);
+                gradescopeLinks.push(cand);
+              }
+              foundGs = true;
             }
-            foundGs = true;
-          } else if (!foundWw && /webwork\.technion\.ac\.il/i.test(probeBlob)) {
-            if (!seenWwUrls.has(cand.url)) {
-              seenWwUrls.add(cand.url);
-              webworkLinks.push(cand);
+          } else if (/webwork\.technion\.ac\.il/i.test(probeBlob)) {
+            detectedKind = "webwork";
+            if (!foundWw) {
+              if (!seenWwUrls.has(cand.url)) {
+                seenWwUrls.add(cand.url);
+                webworkLinks.push(cand);
+              }
+              foundWw = true;
             }
-            foundWw = true;
+          }
+          if (cmid) {
+            nextLtiProbeCache[cmid] = { kind: detectedKind, checkedAt: nowTs };
           }
         } catch {
           // ignore LTI probe failure
@@ -499,12 +592,58 @@ export async function executeMoodleSync({
     await Promise.all(probeTasks.map(fn => fn()));
   }
 
-  // 4. Check submission/grade status (and any page-level due dates) on all open/closed Moodle activities in batches of 6
+  const finalWebworkLinks = dedupeToolLinksByCourse(webworkLinks);
+  const finalGradescopeLinks = dedupeToolLinksByCourse(gradescopeLinks);
+
+  // Notify caller immediately so external WeBWorK & Gradescope scrapes overlap with Phase 4 submission checks
+  if (typeof onExternalLinksReady === "function") {
+    try {
+      onExternalLinksReady({
+        webworkLinks: finalWebworkLinks,
+        gradescopeLinks: finalGradescopeLinks,
+        cookies: [...cookieJar]
+      });
+    } catch {
+      // Never let callback errors interrupt Moodle sync
+    }
+  }
+
+  // 4. Check submission/grade status on incomplete Moodle activities in batches of 8,
+  //    skipping tasks already confirmed completed on the course page or in cache (with known due_timestamp).
+  const cachedCompletedById = new Map();
+  if (Array.isArray(cachedAssignments)) {
+    for (const prev of cachedAssignments) {
+      if (prev && prev.source === "Moodle" && prev.completed === true && prev.due_timestamp !== null && prev.id) {
+        cachedCompletedById.set(String(prev.id), prev);
+      }
+    }
+  }
+
+  for (const item of moodleAssignments) {
+    if (!item.completed && item.open_state !== "not_open") {
+      const cachedDone = cachedCompletedById.get(String(item.id));
+      if (cachedDone) {
+        item.completed = true;
+        item.overdue = false;
+        if (cachedDone.progress_text) {
+          item.progress_text = cachedDone.progress_text;
+        }
+        if (item.due_timestamp === null && cachedDone.due_timestamp !== null) {
+          item.due_timestamp = cachedDone.due_timestamp;
+          item.due_iso = cachedDone.due_iso || null;
+        }
+      }
+    }
+  }
+
   const assignmentsToVerify = moodleAssignments.filter(
-    (item) => item.open_state !== "not_open" && Boolean(getMoodleStatusCheckUrl(item.url, item.cmid))
+    (item) =>
+      item.open_state !== "not_open" &&
+      !(item.completed && (item.due_timestamp !== null || item.open_state === "closed")) &&
+      Boolean(getMoodleStatusCheckUrl(item.url, item.cmid))
   );
-  for (let i = 0; i < assignmentsToVerify.length; i += 6) {
-    const batch = assignmentsToVerify.slice(i, i + 6);
+  for (let i = 0; i < assignmentsToVerify.length; i += 8) {
+    const batch = assignmentsToVerify.slice(i, i + 8);
     await Promise.all(
       batch.map(async (item) => {
         const statusUrl = getMoodleStatusCheckUrl(item.url, item.cmid);
@@ -539,9 +678,10 @@ export async function executeMoodleSync({
   return {
     courses,
     assignments: filterExcludedTasks(moodleAssignments),
-    webworkLinks: dedupeToolLinksByCourse(webworkLinks),
-    gradescopeLinks: dedupeToolLinksByCourse(gradescopeLinks),
+    webworkLinks: finalWebworkLinks,
+    gradescopeLinks: finalGradescopeLinks,
     cookies: cookieJar,
-    moodleCalProp: activeCalProp
+    moodleCalProp: activeCalProp,
+    ltiProbeCache: nextLtiProbeCache
   };
 }

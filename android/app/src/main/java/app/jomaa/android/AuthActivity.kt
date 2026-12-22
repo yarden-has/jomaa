@@ -35,6 +35,7 @@ class AuthActivity : AppCompatActivity() {
     const val EXTRA_COOKIES_JSON = "cookies_json"
     const val EXTRA_USER_LABEL = "user_label"
     const val EXTRA_COOKIES_CLEARED = "cookies_cleared"
+    const val EXTRA_SESSKEY = "sesskey"
 
     private const val MOODLE_BASE_URL = "https://moodle26.technion.ac.il"
     private const val OIDC_LOGIN_URL = "$MOODLE_BASE_URL/auth/oidc/?source=loginpage"
@@ -265,15 +266,15 @@ class AuthActivity : AppCompatActivity() {
       (function() {
         try {
           var loggedOut = document.body && document.body.classList && document.body.classList.contains('notloggedin');
-          var hasSesskey = Boolean(window.M && window.M.cfg && window.M.cfg.sesskey);
+          var sesskey = (window.M && window.M.cfg && window.M.cfg.sesskey) ? String(window.M.cfg.sesskey) : '';
           var labelEl = document.querySelector('.usertext, [data-userfullname]');
           var label = '';
           if (labelEl) {
             label = (labelEl.getAttribute('data-userfullname') || labelEl.textContent || '').trim();
           }
-          return JSON.stringify({ ok: Boolean(hasSesskey && !loggedOut), userLabel: label });
+          return JSON.stringify({ ok: Boolean(sesskey && !loggedOut), userLabel: label, sesskey: sesskey });
         } catch (e) {
-          return JSON.stringify({ ok: false, userLabel: '' });
+          return JSON.stringify({ ok: false, userLabel: '', sesskey: '' });
         }
       })();
     """.trimIndent()
@@ -298,6 +299,7 @@ class AuthActivity : AppCompatActivity() {
         .putExtra(EXTRA_COOKIES_JSON, CookieExtractor.toJsonArray(cookies).toString())
         .putExtra(EXTRA_USER_LABEL, parsed.optString("userLabel", ""))
         .putExtra(EXTRA_COOKIES_CLEARED, didClearCookies)
+        .putExtra(EXTRA_SESSKEY, parsed.optString("sesskey", ""))
       setResult(RESULT_OK, resultIntent)
       finish()
     }

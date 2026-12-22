@@ -8,6 +8,7 @@ const STORAGE_KEYS = {
   COOKIES: "technion_session_cookies_v1",
   CACHE: "technion_assignments_cache_v1",
   CAL_PROP: "technion_moodle_cal_prop_v1",
+  LTI_CACHE: "technion_lti_probe_cache_v1",
   FILTERS: "technion_filter_prefs_v1",
   THEME: "technion_theme_v1",
   HIDDEN_TASKS: "technion_hidden_tasks_v1"
@@ -671,6 +672,7 @@ async function applyAuthSuccessResult(authRes, { triggerSync = true } = {}) {
     saveJson(STORAGE_KEYS.COOKIES, authRes.cookies || []);
     try {
       localStorage.removeItem(STORAGE_KEYS.CAL_PROP);
+      localStorage.removeItem(STORAGE_KEYS.LTI_CACHE);
       localStorage.removeItem(STORAGE_KEYS.CACHE);
     } catch {
       // ignore
@@ -694,7 +696,7 @@ async function applyAuthSuccessResult(authRes, { triggerSync = true } = {}) {
   updateHeaderStatus();
 
   if (triggerSync) {
-    await runSync({ allowAuthPrompt: false });
+    await runSync({ allowAuthPrompt: false, initialSesskey: authRes.sesskey || "" });
   }
 }
 
@@ -726,7 +728,7 @@ async function handleInteractiveAuth({ clearCookies = false, triggerSync = true 
   return { status: "success" };
 }
 
-async function runSync({ allowAuthPrompt = true } = {}) {
+async function runSync({ allowAuthPrompt = true, initialSesskey = "" } = {}) {
   if (state.isSyncing || state.isAuthenticating) return;
   state.isSyncing = true;
   setErrorBanner(false);
@@ -736,8 +738,70 @@ async function runSync({ allowAuthPrompt = true } = {}) {
   const fetchImpl = createNativeFetch(bridge);
   let cookies = loadJson(STORAGE_KEYS.COOKIES, []);
   const moodleCalProp = localStorage.getItem(STORAGE_KEYS.CAL_PROP) || "";
+  const ltiProbeCache = loadJson(STORAGE_KEYS.LTI_CACHE, {});
   const previousAssignments = [...state.assignments];
   let shouldTriggerInteractiveAuth = false;
+
+  const syncExternalLinks = async (syncFn, links, sourceName, cookieSnapshot) => {
+    if (!links.length) return { tasks: [], failedCount: 0, failures: [], cookies: [] };
+    const results = await Promise.all(
+      links.map(async (link) => {
+        try {
+          const res = await syncFn({ cookies: cookieSnapshot, link, fetchImpl });
+          if (res?.warning && (!Array.isArray(res.assignments) || res.assignments.length === 0)) {
+            return { ok: false, link, res, reason: String(res.warning) };
+          }
+          return { ok: true, link, res, reason: "" };
+        } catch (err) {
+          const code = err?.code ? String(err.code) : "";
+          const msg = err?.message ? String(err.message) : "";
+          const reason = code && msg && !msg.includes(code)
+            ? `${code}: ${msg}`
+            : (code || msg || "UNKNOWN");
+          return { ok: false, link, res: { assignments: [], cookies: [] }, reason };
+        }
+      })
+    );
+    const tasks = [];
+    const seenTaskIds = new Set();
+    let failedCount = 0;
+    const failures = [];
+    let collectedCookies = [];
+
+    const pushUnique = (t) => {
+      if (isExcludedClientTask(t)) return;
+      const tid = t?.id ? String(t.id) : "";
+      if (tid && seenTaskIds.has(tid)) return;
+      if (tid) seenTaskIds.add(tid);
+      tasks.push(t);
+    };
+
+    for (const item of results) {
+      if (item.ok) {
+        if (Array.isArray(item.res?.assignments)) {
+          for (const t of item.res.assignments) pushUnique(t);
+        }
+        if (Array.isArray(item.res?.cookies) && item.res.cookies.length > 0) {
+          collectedCookies = mergeCookieJars(collectedCookies, item.res.cookies);
+        }
+      } else {
+        failedCount += 1;
+        if (item.reason) failures.push(item.reason);
+        const linkCourseKey = String(item.link?.course_key || "");
+        for (const cachedTask of previousAssignments) {
+          if (
+            cachedTask.source === sourceName &&
+            (!linkCourseKey || String(cachedTask.course_key || "") === linkCourseKey)
+          ) {
+            pushUnique(cachedTask);
+          }
+        }
+      }
+    }
+    return { tasks, failedCount, failures, cookies: collectedCookies };
+  };
+
+  let overlappedExternalPromise = null;
 
   try {
     setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
@@ -747,10 +811,21 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       email: state.userEmail.includes("@") ? state.userEmail : "",
       moodleCalProp,
       cachedCourses: state.courses,
+      cachedAssignments: previousAssignments,
+      ltiProbeCache,
+      initialSesskey,
+      onExternalLinksReady: ({ webworkLinks: readyWw, gradescopeLinks: readyGs, cookies: readyCookies }) => {
+        if ((readyWw?.length || 0) > 0 || (readyGs?.length || 0) > 0) {
+          overlappedExternalPromise = Promise.all([
+            syncExternalLinks(executeWebworkSync, readyWw || [], "WeBWorK", readyCookies || cookies),
+            syncExternalLinks(executeGradescopeSync, readyGs || [], "Gradescope", readyCookies || cookies)
+          ]);
+        }
+      },
       fetchImpl
     });
 
-    cookies = moodleData.cookies || cookies;
+    cookies = mergeCookieJars(cookies, moodleData.cookies || []);
     saveJson(STORAGE_KEYS.COOKIES, cookies);
     if (moodleData.moodleCalProp) {
       try {
@@ -758,6 +833,9 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       } catch {
         // ignore storage error
       }
+    }
+    if (moodleData.ltiProbeCache && typeof moodleData.ltiProbeCache === "object") {
+      saveJson(STORAGE_KEYS.LTI_CACHE, moodleData.ltiProbeCache);
     }
 
     if (Array.isArray(moodleData.courses) && moodleData.courses.length > 0) {
@@ -781,64 +859,6 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       renderDashboard();
     }
 
-    const syncExternalLinks = async (syncFn, links, sourceName) => {
-      if (!links.length) return { tasks: [], failedCount: 0, failures: [] };
-      const results = await Promise.all(
-        links.map(async (link) => {
-          try {
-            const res = await syncFn({ cookies, link, fetchImpl });
-            if (res?.warning && (!Array.isArray(res.assignments) || res.assignments.length === 0)) {
-              return { ok: false, link, res, reason: String(res.warning) };
-            }
-            return { ok: true, link, res, reason: "" };
-          } catch (err) {
-            const code = err?.code ? String(err.code) : "";
-            const msg = err?.message ? String(err.message) : "";
-            const reason = code && msg && !msg.includes(code)
-              ? `${code}: ${msg}`
-              : (code || msg || "UNKNOWN");
-            return { ok: false, link, res: { assignments: [], cookies: [] }, reason };
-          }
-        })
-      );
-      const tasks = [];
-      const seenTaskIds = new Set();
-      let failedCount = 0;
-      const failures = [];
-
-      const pushUnique = (t) => {
-        if (isExcludedClientTask(t)) return;
-        const tid = t?.id ? String(t.id) : "";
-        if (tid && seenTaskIds.has(tid)) return;
-        if (tid) seenTaskIds.add(tid);
-        tasks.push(t);
-      };
-
-      for (const item of results) {
-        if (item.ok) {
-          if (Array.isArray(item.res?.assignments)) {
-            for (const t of item.res.assignments) pushUnique(t);
-          }
-          if (Array.isArray(item.res?.cookies) && item.res.cookies.length > 0) {
-            cookies = mergeCookieJars(cookies, item.res.cookies);
-          }
-        } else {
-          failedCount += 1;
-          if (item.reason) failures.push(item.reason);
-          const linkCourseKey = String(item.link?.course_key || "");
-          for (const cachedTask of previousAssignments) {
-            if (
-              cachedTask.source === sourceName &&
-              (!linkCourseKey || String(cachedTask.course_key || "") === linkCourseKey)
-            ) {
-              pushUnique(cachedTask);
-            }
-          }
-        }
-      }
-      return { tasks, failedCount, failures };
-    };
-
     let partialWarning = "";
     if (wwLinks.length > 0 || gsLinks.length > 0) {
       const sourcesLabel = [
@@ -847,10 +867,14 @@ async function runSync({ allowAuthPrompt = true } = {}) {
       ].filter(Boolean).join(" ו-");
       setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
 
-      const [wwRes, gsRes] = await Promise.all([
-        syncExternalLinks(executeWebworkSync, wwLinks, "WeBWorK"),
-        syncExternalLinks(executeGradescopeSync, gsLinks, "Gradescope")
-      ]);
+      const [wwRes, gsRes] = await (
+        overlappedExternalPromise ||
+        Promise.all([
+          syncExternalLinks(executeWebworkSync, wwLinks, "WeBWorK", cookies),
+          syncExternalLinks(executeGradescopeSync, gsLinks, "Gradescope", cookies)
+        ])
+      );
+      cookies = mergeCookieJars(cookies, [...(wwRes.cookies || []), ...(gsRes.cookies || [])]);
       saveJson(STORAGE_KEYS.COOKIES, cookies);
       state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
       const failedParts = [];
