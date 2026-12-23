@@ -193,6 +193,9 @@ class AuthActivity : AppCompatActivity() {
       override fun onPageCommitVisible(view: WebView, url: String?) {
         super.onPageCommitVisible(view, url)
         if (url == null || completed.get()) return
+        if (provider == PROVIDER_MOODLE && url.contains("login.microsoftonline.com", ignoreCase = true)) {
+          captureMicrosoftEmailFromDom(view)
+        }
         if (isAuthenticatedLandingUrl(url)) {
           verifySessionAndFinish(view)
         }
@@ -327,11 +330,18 @@ class AuthActivity : AppCompatActivity() {
           if (el && el.textContent && el.textContent.indexOf('@') !== -1) return el.textContent.trim();
           var inp = document.querySelector('input[name="loginfmt"]');
           if (inp && inp.value && inp.value.indexOf('@') !== -1) return inp.value.trim();
-          var tiles = document.querySelectorAll('div[data-test-id]');
-          if (tiles.length === 1) {
-            var id = (tiles[0].getAttribute('data-test-id') || '').trim();
-            if (id.indexOf('@') !== -1) return id;
+          var nodes = document.querySelectorAll('[data-test-id], [data-testid]');
+          var emails = [];
+          for (var i = 0; i < nodes.length; i++) {
+            var id = (nodes[i].getAttribute('data-test-id') || nodes[i].getAttribute('data-testid') || '').trim();
+            if (id.indexOf('@') !== -1 && emails.indexOf(id) === -1) emails.push(id);
           }
+          if (emails.length === 1) return emails[0];
+          var techEmails = emails.filter(function(e) {
+            var l = e.toLowerCase();
+            return l.endsWith('@technion.ac.il') || l.indexOf('.technion.ac.il') !== -1;
+          });
+          if (techEmails.length === 1) return techEmails[0];
         } catch (e) {}
         return '';
       })();

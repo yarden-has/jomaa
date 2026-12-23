@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity() {
 
   private lateinit var rootContainer: LinearLayout
   private lateinit var statusBarSpacer: View
+  private lateinit var webViewContainer: FrameLayout
   private lateinit var webView: WebView
   private var bridge: NativeHttpBridge? = null
   private var silentAuthRunner: SilentMoodleAuthRunner? = null
@@ -117,17 +119,27 @@ class MainActivity : AppCompatActivity() {
     statusBarSpacer = View(this).apply {
       setBackgroundColor(HEADER_BAR_COLOR)
     }
+    webViewContainer = FrameLayout(this).apply {
+      setBackgroundColor(DARK_BG_COLOR)
+    }
     webView = WebView(this).apply {
       setBackgroundColor(DARK_BG_COLOR)
     }
     webViewInitialized = true
 
+    webViewContainer.addView(
+      webView,
+      FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT
+      )
+    )
     rootContainer.addView(
       statusBarSpacer,
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0)
     )
     rootContainer.addView(
-      webView,
+      webViewContainer,
       LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
     )
     setContentView(rootContainer)
@@ -249,7 +261,7 @@ class MainActivity : AppCompatActivity() {
       silentAuthRunner?.cancel()
       val runner = SilentMoodleAuthRunner(
         context = this,
-        hostContainer = rootContainer,
+        hostContainer = webViewContainer,
         emailHint = opts.emailHint,
         onSuccess = { silent ->
           silentAuthRunner = null
@@ -346,9 +358,11 @@ class MainActivity : AppCompatActivity() {
 
   private fun applySystemBarsTheme(theme: String) {
     val isLight = theme == "light"
+    val pageColor = if (isLight) LIGHT_PAGE_COLOR else DARK_BG_COLOR
     statusBarSpacer.setBackgroundColor(HEADER_BAR_COLOR)
-    rootContainer.setBackgroundColor(if (isLight) LIGHT_PAGE_COLOR else DARK_BG_COLOR)
-    webView.setBackgroundColor(if (isLight) LIGHT_PAGE_COLOR else DARK_BG_COLOR)
+    rootContainer.setBackgroundColor(pageColor)
+    webViewContainer.setBackgroundColor(pageColor)
+    webView.setBackgroundColor(pageColor)
     WindowInsetsControllerCompat(window, window.decorView).apply {
       isAppearanceLightStatusBars = false
       isAppearanceLightNavigationBars = isLight

@@ -800,9 +800,15 @@ async function handleInteractiveAuth({
 
   const emailHint = state.technionEmail || (state.userEmail.includes("@") ? state.userEmail : "");
   let authRes;
+  if (silentFirst && provider === "moodle") {
+    setSyncBanner(true, "מחדש חיבור אוטומטי מול הטכניון...");
+  }
   try {
     authRes = await bridge.openAuth({ provider, clearCookies, silentFirst, emailHint });
   } finally {
+    if (silentFirst && provider === "moodle") {
+      setSyncBanner(false);
+    }
     state.isAuthenticating = false;
     setActionButtonsDisabled(false);
   }
