@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jomaa</string>
+    <string name="auth_title">התחברות לטכניון</string>
+    <string name="auth_title_gradescope">התחברות ל-Gradescope</string>
+    <string name="auth_cancel">ביטול</string>
+    <string name="auth_switch_account">החלף חשבון</string>
+    <string name="auth_completing">התחברת בהצלחה! מעביר ל-Jomaa…</string>
+    <string name="auth_completing_gradescope">התחברת ל-Gradescope! מעביר ל-Jomaa…</string>
+    <string name="auth_offline_error">לא ניתן לטעון את עמוד ההתחברות של הטכניון. בדוק את חיבור האינטרנט ונסה שנית.</string>
+    <string name="auth_offline_error_gradescope">לא ניתן לטעון את עמוד ההתחברות של Gradescope. בדוק את חיבור האינטרנט ונסה שנית.</string>
+    <string name="auth_retry">נסה שנית</string>
+    <string name="webview_update_required">נדרש עדכון של Android System WebView ב-Google Play כדי להפעיל את Jomaa.</string>
+</resources>

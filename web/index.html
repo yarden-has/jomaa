@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0E1014" />
+  <title>Jomaa — לוח מטלות הטכניון</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand-group">
+        <div class="brand-heading-row">
+          <h1 class="flap-brand" aria-label="Jomaa" dir="ltr">
+            <span class="flap-char" aria-hidden="true">J</span>
+            <span class="flap-char" aria-hidden="true">O</span>
+            <span class="flap-char" aria-hidden="true">M</span>
+            <span class="flap-char" aria-hidden="true">A</span>
+            <span class="flap-char" aria-hidden="true">A</span>
+          </h1>
+        </div>
+        <p class="brand-subtitle">
+          <span class="status-dot" id="headerStatusDot" aria-hidden="true"></span>
+          <span id="userStatusText">לא מחובר</span>
+          <span class="meta-sep" aria-hidden="true">·</span>
+          <span id="lastSyncedText">טרם סונכרן</span>
+        </p>
+      </div>
+
+      <div class="header-actions">
+        <button type="button" class="btn btn-primary" id="syncNowBtn">
+          <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+            <path d="M3 3v5h5" />
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+            <path d="M16 16h5v5" />
+          </svg>
+          <span>סנכרן<span class="sync-label-extra"> עכשיו</span></span>
+        </button>
+
+        <button type="button" class="btn btn-ghost btn-icon-mobile" id="themeToggleBtn" aria-label="החלף ערכת נושא" title="החלף ערכת נושא">
+          <svg class="btn-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <svg class="btn-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <span class="btn-label-desktop" id="themeToggleLabel">בהיר</span>
+        </button>
+
+        <div class="account-menu-wrap" id="accountMenuWrap">
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon-mobile"
+            id="openAuthModalBtn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-label="חשבונות והתחברות"
+            title="חשבונות והתחברות"
+          >
+            <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+              <circle cx="12" cy="7" r="4" />
+            </svg>
+            <span class="btn-label-desktop">התחברות</span>
+          </button>
+
+          <div class="account-popover" id="accountMenu" hidden role="menu" aria-label="חיבור חשבונות">
+            <div class="account-popover-item">
+              <div class="account-popover-meta">
+                <span class="account-popover-title">Moodle (הטכניון)</span>
+                <span class="account-popover-status" id="moodleAccountStatus">לא מחובר</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="moodleLoginMenuBtn" role="menuitem">התחבר</button>
+            </div>
+            <div class="account-popover-divider" aria-hidden="true"></div>
+            <div class="account-popover-item">
+              <div class="account-popover-meta">
+                <span class="account-popover-title">Gradescope</span>
+                <span class="account-popover-status" id="gradescopeAccountStatus">לא מחובר</span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="gradescopeLoginMenuBtn" role="menuitem">התחבר</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <nav class="concourse-rail" aria-label="סינון מטלות">
+    <div class="concourse-rail-inner">
+      <div class="status-chips-row" role="group" aria-label="סינון לפי סטטוס ומצב פתיחה">
+        <button type="button" class="chip active" data-chip="open_incomplete">
+          <span>פתוחות</span>
+          <span class="chip-count mono-num" id="countOpen">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="completed">
+          <span>הושלמו</span>
+          <span class="chip-count mono-num" id="countCompleted">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="not_open">
+          <span>טרם נפתחו</span>
+          <span class="chip-count mono-num" id="countNotOpen">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="all">
+          <span>הכל</span>
+          <span class="chip-count mono-num" id="countAll">0</span>
+        </button>
+        <button type="button" class="chip" data-chip="hidden">
+          <span>מוסתרות</span>
+          <span class="chip-count mono-num" id="countHidden">0</span>
+        </button>
+      </div>
+
+      <button
+        type="button"
+        class="mobile-filters-toggle"
+        id="mobileFiltersToggleBtn"
+        aria-expanded="false"
+        aria-controls="compactSelectsRow"
+        aria-label="פתח אפשרויות סינון נוספות"
+      >
+        <svg class="btn-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+        </svg>
+        <span>סינון</span>
+        <span class="filter-active-dot" id="mobileFilterActiveDot" hidden aria-hidden="true"></span>
+      </button>
+
+      <div class="compact-selects-row" id="compactSelectsRow" data-mobile-open="false">
+        <div class="course-multiselect" id="courseMultiselect">
+          <button
+            type="button"
+            id="courseFilterBtn"
+            class="compact-select course-multiselect-btn"
+            aria-haspopup="true"
+            aria-expanded="false"
+            aria-label="סינון לפי קורסים"
+          >
+            <span id="courseFilterBtnLabel">קורסים: הכל</span>
+            <svg class="select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="6 9 12 15 18 9" />
+            </svg>
+          </button>
+          <div id="courseFilterMenu" class="course-multiselect-menu" hidden>
+            <div class="course-multiselect-actions">
+              <button type="button" class="mini-link-btn" id="courseSelectAllBtn">בחר הכל</button>
+              <button type="button" class="mini-link-btn" id="courseClearAllBtn">נקה הכל</button>
+            </div>
+            <div id="courseFilterOptionsList" class="course-multiselect-list"></div>
+          </div>
+        </div>
+
+        <select id="dueFilter" class="compact-select" aria-label="סינון לפי תאריך סיום">
+          <option value="all">סיום: הכל</option>
+          <option value="72h">סיום: ב-72 שעות</option>
+          <option value="14d">סיום: ב-14 הימים הקרובים</option>
+          <option value="custom">סיום: עד תאריך...</option>
+        </select>
+
+        <input type="date" id="customDueDate" class="compact-date-input" aria-label="בחר תאריך סיום מקסימלי" hidden />
+      </div>
+    </div>
+  </nav>
+
+  <main class="main-container">
+    <div class="sync-banner" id="syncBanner" data-visible="false" role="status" aria-live="polite">
+      <span class="sync-lamp" aria-hidden="true"></span>
+      <span id="syncBannerText">מסנכרן נתונים...</span>
+    </div>
+
+    <div class="error-banner" id="errorBanner" data-visible="false" role="alert"></div>
+
+    <div class="gs-prompt-banner" id="gradescopePromptBanner" data-visible="false" role="region" aria-label="התחברות ל-Gradescope">
+      <div class="gs-prompt-text">
+        <span class="source-tag source-gs">Gradescope</span>
+        <span>חבר את חשבון Gradescope שלך ישירות כדי להציג מטלות מ-Gradescope בתוך הקורסים.</span>
+      </div>
+      <div class="gs-prompt-actions">
+        <button type="button" class="btn btn-primary btn-sm" id="connectGradescopeBannerBtn">התחבר ל-Gradescope</button>
+        <button type="button" class="btn btn-ghost btn-sm gs-dismiss-btn" id="dismissGradescopeBannerBtn" aria-label="התעלם">התעלם</button>
+      </div>
+    </div>
+
+    <!-- Course Boards Stack -->
+    <div class="courses-stack" id="coursesContainer">
+      <div class="empty-state-card">
+        <div class="empty-flap-row" aria-hidden="true" dir="ltr">
+          <span class="flap-char flap-char-lg">S</span>
+          <span class="flap-char flap-char-lg">Y</span>
+          <span class="flap-char flap-char-lg">N</span>
+          <span class="flap-char flap-char-lg">C</span>
+        </div>
+        <p class="empty-state-title">לחץ על "סנכרן עכשיו" כדי לטעון את המטלות מ-Moodle, WeBWorK ו-Gradescope.</p>
+        <p class="empty-state-sub">העוגיות ונתוני המטלות נשמרים במכשיר שלך בלבד ואינם נשמרים בשום שרת.</p>
+      </div>
+    </div>
+  </main>
+
+  <div class="undo-toast" id="undoToast" data-visible="false" role="status" aria-live="polite">
+    <span class="undo-toast-text" id="undoToastText"></span>
+    <button type="button" class="undo-toast-btn" id="undoToastBtn">בטל</button>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
