@@ -2,6 +2,11 @@ import { extractCourseKey } from "./_lib/dates.js";
 import { serializeCookieHeader, extractSetCookies, mergeCookieJars } from "./_lib/cookies.js";
 import { filterExcludedTasks, shouldExcludeTask } from "./_lib/task-filters.js";
 import {
+  assertAllowedMoodleUrl,
+  assertAllowedExternalUrl,
+  sanitizeMoodleCalProp
+} from "./_lib/url-safety.js";
+import {
   decodeHtmlEntities,
   extractMoodleSesskey,
   applyMicrosoftLoginHint,
@@ -53,7 +58,7 @@ export async function trySilentOidcRefresh({
   cookies = [],
   email = ""
 }) {
-  const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+  const cleanMoodleUrl = assertAllowedMoodleUrl(moodleUrl);
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
   if (cookieJar.length === 0) {
     return { ok: false, cookies: cookieJar, sesskey: null };
@@ -82,6 +87,7 @@ export async function trySilentOidcRefresh({
         delete reqHeaders["Content-Type"];
       }
 
+      currentUrl = assertAllowedExternalUrl(currentUrl, { allowMicrosoftAuth: true });
       const resp = await fetchImpl(currentUrl, {
         method,
         headers: reqHeaders,
@@ -206,9 +212,9 @@ export async function executeMoodleSync({
   fetchImpl = globalThis.fetch,
   nowTs = Math.floor(Date.now() / 1000)
 }) {
-  const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+  const cleanMoodleUrl = assertAllowedMoodleUrl(moodleUrl);
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
-  let activeCalProp = String(moodleCalProp || "").trim();
+  let activeCalProp = sanitizeMoodleCalProp(moodleCalProp);
 
   // 1. Verify Moodle session on /my/ and extract sesskey
   const myUrl = `${cleanMoodleUrl}/my/`;
@@ -367,9 +373,10 @@ export async function executeMoodleSync({
     const batchResults = await Promise.all(
       batch.map(async (course) => {
         try {
-          const cResp = await fetchImpl(course.viewurl, {
+          const safeCourseUrl = assertAllowedExternalUrl(course.viewurl);
+          const cResp = await fetchImpl(safeCourseUrl, {
             method: "GET",
-            headers: { "Cookie": serializeCookieHeader(cookieJar, course.viewurl) }
+            headers: { "Cookie": serializeCookieHeader(cookieJar, safeCourseUrl) }
           });
           const html = await cResp.text();
           return { course, parsed: parseMoodleCoursePage(html, course, cleanMoodleUrl, nowTs) };
@@ -456,9 +463,10 @@ export async function executeMoodleSync({
       for (const cand of candidates) {
         if (foundGs && foundWw) break;
         try {
-          const resp = await fetchImpl(cand.launch_url, {
+          const safeLaunchUrl = assertAllowedExternalUrl(cand.launch_url);
+          const resp = await fetchImpl(safeLaunchUrl, {
             method: "GET",
-            headers: { "Cookie": serializeCookieHeader(cookieJar, cand.launch_url) }
+            headers: { "Cookie": serializeCookieHeader(cookieJar, safeLaunchUrl) }
           });
           const lhtml = await resp.text();
           const probeBlob = `${lhtml}\n${resp.url || ""}`;
@@ -496,9 +504,10 @@ export async function executeMoodleSync({
         const statusUrl = getMoodleStatusCheckUrl(item.url, item.cmid);
         if (!statusUrl) return;
         try {
-          const resp = await fetchImpl(statusUrl, {
+          const safeStatusUrl = assertAllowedExternalUrl(statusUrl);
+          const resp = await fetchImpl(safeStatusUrl, {
             method: "GET",
-            headers: { "Cookie": serializeCookieHeader(cookieJar, statusUrl) }
+            headers: { "Cookie": serializeCookieHeader(cookieJar, safeStatusUrl) }
           });
           const html = await resp.text();
           const status = parseMoodleSubmissionStatus(html, nowTs);
