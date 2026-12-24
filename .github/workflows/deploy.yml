@@ -10,6 +10,8 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      TZ: Asia/Jerusalem
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -78,7 +80,7 @@ jobs:
 
       - name: Connect to Tailscale
         if: steps.check.outputs.ready == 'true'
-        uses: tailscale/github-action@v3
+        uses: tailscale/github-action@v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}

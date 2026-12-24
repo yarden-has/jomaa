@@ -27,7 +27,7 @@ def run_js_module_test(module_paths: list[Path], script_body: str):
     bundle = "\n".join(bundle_parts) + "\n" + script_body
     with sync_playwright() as p:
         browser = launch_test_chromium(p)
-        page = browser.new_page()
+        page = browser.new_page(timezone_id="Asia/Jerusalem")
         res = page.evaluate(f"async () => {{ {bundle} }}")
         browser.close()
         return res

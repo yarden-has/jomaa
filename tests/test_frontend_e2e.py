@@ -235,7 +235,7 @@ def test_frontend_desktop_and_mobile():
         browser = launch_test_chromium(p)
 
         # 1. Desktop Viewport Verification (1360x900)
-        page = browser.new_page(viewport={"width": 1360, "height": 900})
+        page = browser.new_page(viewport={"width": 1360, "height": 900}, timezone_id="Asia/Jerusalem")
         page.add_init_script("""
             (() => {
                 const realNow = Date.now.bind(Date);
