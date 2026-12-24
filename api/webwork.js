@@ -5,6 +5,7 @@ import {
   fetchWithCookieJar
 } from "./_lib/cookies.js";
 import { filterExcludedTasks } from "./_lib/task-filters.js";
+import { assertAllowedWebworkBaseUrl, assertAllowedExternalUrl } from "./_lib/url-safety.js";
 import {
   parseLtiLaunchForm,
   parseWebworkSetsPage,
@@ -19,14 +20,16 @@ export async function executeWebworkSync({
   fetchImpl = globalThis.fetch,
   nowTs = Math.floor(Date.now() / 1000)
 }) {
+  const safeWebworkBaseUrl = assertAllowedWebworkBaseUrl(webworkBaseUrl);
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
   const targetUrl = link.launch_url || link.url;
   if (!targetUrl) {
     return { assignments: [], cookies: cookieJar };
   }
+  const safeTargetUrl = assertAllowedExternalUrl(targetUrl);
 
   // 1. Fetch launch URL (either Moodle LTI launch.php or direct WeBWorK URL)
-  let stepRes = await fetchWithCookieJar(fetchImpl, targetUrl, { method: "GET" }, cookieJar);
+  let stepRes = await fetchWithCookieJar(fetchImpl, safeTargetUrl, { method: "GET" }, cookieJar);
   cookieJar = stepRes.cookieJar;
   let currentUrl = stepRes.url;
   let currentHtml = stepRes.html;
@@ -52,7 +55,7 @@ export async function executeWebworkSync({
     );
 
     if (isLtiOrTargetForm) {
-      const actionUrl = new URL(ltiForm.actionUrl, currentUrl).toString();
+      const actionUrl = assertAllowedExternalUrl(new URL(ltiForm.actionUrl, currentUrl).toString());
       const formParams = new URLSearchParams();
       for (const [k, v] of Object.entries(ltiForm.fields)) {
         formParams.append(k, v);
@@ -78,7 +81,8 @@ export async function executeWebworkSync({
       const wwAnchorMatch = currentHtml.match(/<a\b[^>]*href=(?:"([^"]*webwork\.technion\.ac\.il[^"]*)"|'([^']*webwork\.technion\.ac\.il[^']*)')/i);
       const wwHref = wwAnchorMatch ? (wwAnchorMatch[1] || wwAnchorMatch[2]) : "";
       if (wwHref) {
-        stepRes = await fetchWithCookieJar(fetchImpl, new URL(wwHref, currentUrl).toString(), { method: "GET" }, cookieJar);
+        const safeWwHref = assertAllowedExternalUrl(new URL(wwHref, currentUrl).toString());
+        stepRes = await fetchWithCookieJar(fetchImpl, safeWwHref, { method: "GET" }, cookieJar);
         cookieJar = stepRes.cookieJar;
         currentUrl = stepRes.url;
         currentHtml = stepRes.html;
@@ -101,7 +105,7 @@ export async function executeWebworkSync({
       wwCourseId = parts[idx + 1];
       if (parts.length > idx + 2) {
         // Landed inside a specific set; fetch course root
-        const rootUrl = `${webworkBaseUrl.replace(/\/$/, "")}/${wwCourseId}/${queryStr}`;
+        const rootUrl = assertAllowedExternalUrl(`${safeWebworkBaseUrl}/${wwCourseId}/${queryStr}`);
         const rootRes = await fetchWithCookieJar(fetchImpl, rootUrl, { method: "GET" }, cookieJar);
         cookieJar = rootRes.cookieJar;
         currentUrl = rootRes.url || rootUrl;
@@ -137,7 +141,7 @@ export async function executeWebworkSync({
   }
   if (wwCourseId && sets.length > 0) {
     try {
-      const gradesUrl = `${webworkBaseUrl.replace(/\/$/, "")}/${wwCourseId}/grades${queryStr}`;
+      const gradesUrl = assertAllowedExternalUrl(`${safeWebworkBaseUrl}/${wwCourseId}/grades${queryStr}`);
       const gradesResp = await fetchImpl(gradesUrl, {
         method: "GET",
         headers: { "Cookie": serializeCookieHeader(cookieJar, gradesUrl) }
@@ -179,7 +183,8 @@ export default async function webworkHandler(req, res) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify(result));
   } catch (err) {
-    res.statusCode = 500;
+    const status = err?.statusCode || 500;
+    res.statusCode = status;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify({ error: err?.message || "WEBWORK_SYNC_ERROR" }));
   }

@@ -1,6 +1,7 @@
 import { fetchWithCookieJar } from "./_lib/cookies.js";
 import { parseLtiLaunchForm, parseGradescopeCoursePage, resolveRelativeUrl } from "./_lib/html-parsers.js";
 import { filterExcludedTasks } from "./_lib/task-filters.js";
+import { assertAllowedExternalUrl } from "./_lib/url-safety.js";
 
 function looksLikeGradescopeCoursePage(html) {
   const s = String(html || "");
@@ -22,7 +23,7 @@ export async function executeGradescopeSync({
   }
 
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
-  const startUrl = link.launch_url || link.url;
+  const startUrl = assertAllowedExternalUrl(link.launch_url || link.url);
 
   const first = await fetchWithCookieJar(fetchImpl, startUrl, { method: "GET" }, cookieJar);
   cookieJar = first.cookieJar;
@@ -35,7 +36,7 @@ export async function executeGradescopeSync({
 
     const form = parseLtiLaunchForm(currentHtml);
     if (form) {
-      const actionUrl = resolveRelativeUrl(currentUrl, form.actionUrl);
+      const actionUrl = assertAllowedExternalUrl(resolveRelativeUrl(currentUrl, form.actionUrl));
       const params = new URLSearchParams();
       for (const [k, v] of Object.entries(form.fields)) {
         params.append(k, v);
@@ -67,7 +68,8 @@ export async function executeGradescopeSync({
         nextUrl = jsUrlMatch[1].replace(/\\\//g, "/").replace(/\\u0026/g, "&");
       }
       if (nextUrl) {
-        const getRes = await fetchWithCookieJar(fetchImpl, nextUrl, { method: "GET" }, cookieJar);
+        const safeNextUrl = assertAllowedExternalUrl(nextUrl);
+        const getRes = await fetchWithCookieJar(fetchImpl, safeNextUrl, { method: "GET" }, cookieJar);
         cookieJar = getRes.cookieJar;
         currentHtml = getRes.html;
         currentUrl = getRes.url;
@@ -81,7 +83,8 @@ export async function executeGradescopeSync({
   // If LTI landed on a specific assignment subpage (/courses/{id}/assignments/...), fetch the course root
   const subCourseMatch = String(currentUrl || "").match(/^(https?:\/\/[^/]+\/courses\/\d+)\/assignments\//i);
   if (subCourseMatch && !looksLikeGradescopeCoursePage(currentHtml)) {
-    const courseRes = await fetchWithCookieJar(fetchImpl, subCourseMatch[1], { method: "GET" }, cookieJar);
+    const safeCourseUrl = assertAllowedExternalUrl(subCourseMatch[1]);
+    const courseRes = await fetchWithCookieJar(fetchImpl, safeCourseUrl, { method: "GET" }, cookieJar);
     cookieJar = courseRes.cookieJar;
     currentHtml = courseRes.html;
     currentUrl = courseRes.url;
@@ -137,10 +140,11 @@ export default async function gradescopeHandler(req, res) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify(result));
   } catch (err) {
-    res.statusCode = 500;
+    const status = err?.statusCode || 500;
+    res.statusCode = status;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify({
-      error: "GRADESCOPE_SYNC_FAILED",
+      error: status === 400 ? "INVALID_URL" : "GRADESCOPE_SYNC_FAILED",
       message: err?.message || "Unknown Gradescope sync error"
     }));
   }

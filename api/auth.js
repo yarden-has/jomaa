@@ -1,6 +1,10 @@
 import { extractMoodleSesskey, applyMicrosoftLoginHint } from "./_lib/html-parsers.js";
 import { trySilentOidcRefresh } from "./moodle.js";
 import { acquireAuthSlot } from "./_lib/browser-pool.js";
+import {
+  assertAllowedMoodleUrl,
+  isAllowedBrowserRequestUrl
+} from "./_lib/url-safety.js";
 
 const ATTEMPT_TTL_MS = 60_000;
 const TWO_FA_TIMEOUT_MS = 40_000;
@@ -264,7 +268,18 @@ export default async function authHandler(req, res) {
   let slot = null;
   let context = null;
   try {
-    const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
+    let cleanMoodleUrl;
+    try {
+      cleanMoodleUrl = assertAllowedMoodleUrl(moodleUrl);
+    } catch {
+      const message = "כתובת השרת אינה מורשית.";
+      storeAuthAttempt(attemptId, { status: "error", error: message });
+      sendEvent({ type: "ERROR", error: message });
+      if (!clientClosed && !res.writableEnded) {
+        res.end();
+      }
+      return;
+    }
     const initialCookies = normalizeCookiesForPlaywright(cookies);
 
     // 0. Fast Path: Try pure-fetch silent OIDC refresh before acquiring a Chromium slot
@@ -330,6 +345,14 @@ export default async function authHandler(req, res) {
     if (initialCookies.length > 0) {
       await context.addCookies(initialCookies);
     }
+
+    await context.route("**/*", (route) => {
+      const reqUrl = route.request().url();
+      if (!isAllowedBrowserRequestUrl(reqUrl)) {
+        return route.abort("blockedbyclient");
+      }
+      return route.continue();
+    });
 
     const page = await context.newPage();
 

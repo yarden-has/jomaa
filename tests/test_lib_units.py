@@ -35,7 +35,7 @@ def run_js_module_test(module_paths: list[Path], script_body: str):
 
 def test_dates_and_cookies():
     res = run_js_module_test(
-        [ROOT / "api" / "_lib" / "dates.js", ROOT / "api" / "_lib" / "cookies.js"],
+        [ROOT / "api" / "_lib" / "dates.js", ROOT / "api" / "_lib" / "url-safety.js", ROOT / "api" / "_lib" / "cookies.js"],
         """
         const nowTs = 1794000000; // 2026-11-06
         const m1 = parseMoodleActivityDates(
@@ -95,6 +95,7 @@ def test_html_parsers():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
         ],
@@ -276,6 +277,7 @@ def test_serverless_handlers():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
@@ -534,6 +536,7 @@ def test_ios_auth_mitigations_and_deadline_grace():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
@@ -659,6 +662,7 @@ def test_gradescope_parsing_and_sync():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
@@ -898,6 +902,7 @@ def test_moodle_quiz_locked_and_graded_status():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",
@@ -1051,6 +1056,7 @@ def test_webwork_missing_and_advance_tasks():
     res = run_js_module_test(
         [
             ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
             ROOT / "api" / "_lib" / "cookies.js",
             ROOT / "api" / "_lib" / "task-filters.js",
             ROOT / "api" / "_lib" / "html-parsers.js",

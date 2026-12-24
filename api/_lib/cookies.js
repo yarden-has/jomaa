@@ -1,3 +1,5 @@
+import { assertAllowedExternalUrl } from "./url-safety.js";
+
 export function serializeCookieHeader(cookies, targetUrl) {
   if (!Array.isArray(cookies) || cookies.length === 0) return "";
   let host = "";
@@ -115,6 +117,9 @@ export async function fetchWithCookieJar(fetchImpl, initialUrl, initOpts, cookie
   let lastResp = null;
 
   for (let hop = 0; hop <= maxRedirects; hop++) {
+    currentUrl = assertAllowedExternalUrl(currentUrl, {
+      allowMicrosoftAuth: Boolean(initOpts?.allowMicrosoftAuth)
+    });
     const reqHeaders = {
       ...extraHeaders,
       Cookie: serializeCookieHeader(jar, currentUrl)

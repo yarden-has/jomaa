@@ -5,6 +5,15 @@ import {
   AuthQueueFullError,
   createBrowserPool
 } from "../api/_lib/browser-pool.js";
+import { fetchWithCookieJar } from "../api/_lib/cookies.js";
+import {
+  assertAllowedExternalUrl,
+  assertAllowedMoodleUrl,
+  assertAllowedWebworkBaseUrl,
+  isAllowedBrowserRequestUrl,
+  isBlockedInternalHost,
+  sanitizeMoodleCalProp
+} from "../api/_lib/url-safety.js";
 import { createAppServer } from "../server.js";
 
 function createFakeBrowserFactory() {
@@ -513,6 +522,170 @@ describe("server.js", () => {
       });
       assert.equal(bigRes.statusCode, 413);
       assert.deepEqual(JSON.parse(bigRes.body), { error: "PAYLOAD_TOO_LARGE" });
+    } finally {
+      await close();
+    }
+  });
+});
+
+describe("url-safety SSRF protection", () => {
+  it("allows legitimate Technion, Gradescope, Turnitin, and Microsoft auth URLs", () => {
+    assert.equal(assertAllowedMoodleUrl(""), "https://moodle26.technion.ac.il");
+    assert.equal(
+      assertAllowedMoodleUrl("https://moodle26.technion.ac.il/my/?foo=1"),
+      "https://moodle26.technion.ac.il"
+    );
+    assert.equal(
+      assertAllowedMoodleUrl("https://moodle.technion.ac.il"),
+      "https://moodle.technion.ac.il"
+    );
+    assert.equal(
+      assertAllowedWebworkBaseUrl("https://webwork.technion.ac.il/webwork2/"),
+      "https://webwork.technion.ac.il/webwork2"
+    );
+    assert.equal(
+      assertAllowedExternalUrl("https://www.gradescope.com/courses/123"),
+      "https://www.gradescope.com/courses/123"
+    );
+    assert.equal(
+      assertAllowedExternalUrl("https://lti.int.turnitin.com/launch/gs"),
+      "https://lti.int.turnitin.com/launch/gs"
+    );
+    assert.throws(
+      () => assertAllowedExternalUrl("https://login.microsoftonline.com/common/oauth2/authorize"),
+      (err) => err.statusCode === 400 && err.code === "INVALID_URL"
+    );
+    assert.equal(
+      assertAllowedExternalUrl("https://login.microsoftonline.com/common/oauth2/authorize", {
+        allowMicrosoftAuth: true
+      }),
+      "https://login.microsoftonline.com/common/oauth2/authorize"
+    );
+    assert.equal(
+      sanitizeMoodleCalProp("userid=54321&authtoken=deadbeef_1234"),
+      "userid=54321&authtoken=deadbeef_1234"
+    );
+    assert.equal(sanitizeMoodleCalProp("userid=1&authtoken=abc&evil=1"), "");
+    assert.equal(sanitizeMoodleCalProp("preset_time=all"), "");
+  });
+
+  it("blocks internal, loopback, IP-literal, single-label, non-HTTPS, credentialed, and non-443 URLs", () => {
+    const blockedHosts = [
+      "",
+      "localhost",
+      "foo.localhost",
+      "printer.local",
+      "host.docker.internal",
+      "coolify",
+      "coolify-db",
+      "jomaa-mock-idp",
+      "127.0.0.1",
+      "192.168.1.1",
+      "100.66.162.52",
+      "0.0.0.0",
+      "2130706433",
+      "0x7f000001",
+      "::1"
+    ];
+    for (const h of blockedHosts) {
+      assert.equal(isBlockedInternalHost(h), true, `Expected blocked host: ${h}`);
+    }
+
+    const blockedUrls = [
+      "http://127.0.0.1:8000",
+      "http://localhost:3000",
+      "http://192.168.1.1",
+      "http://100.66.162.52:8000",
+      "http://coolify:8080",
+      "http://jomaa-mock-idp:4000",
+      "https://evil.example.com",
+      "https://moodle26.technion.ac.il.evil.com",
+      "https://user:pass@moodle26.technion.ac.il",
+      "https://moodle26.technion.ac.il:8443",
+      "http://moodle26.technion.ac.il",
+      "file:///etc/passwd"
+    ];
+    for (const url of blockedUrls) {
+      assert.throws(
+        () => assertAllowedMoodleUrl(url),
+        (err) => err.statusCode === 400 && err.code === "INVALID_URL",
+        `Expected assertAllowedMoodleUrl to reject: ${url}`
+      );
+      assert.throws(
+        () => assertAllowedExternalUrl(url, { allowMicrosoftAuth: true }),
+        (err) => err.statusCode === 400 && err.code === "INVALID_URL",
+        `Expected assertAllowedExternalUrl to reject: ${url}`
+      );
+    }
+
+    assert.equal(isAllowedBrowserRequestUrl("about:blank"), true);
+    assert.equal(isAllowedBrowserRequestUrl("data:text/plain,hi"), true);
+    assert.equal(isAllowedBrowserRequestUrl("https://moodle26.technion.ac.il/my/"), true);
+    assert.equal(isAllowedBrowserRequestUrl("http://192.168.1.1/"), false);
+    assert.equal(isAllowedBrowserRequestUrl("https://127.0.0.1:8000/"), false);
+    assert.equal(isAllowedBrowserRequestUrl("https://coolify/"), false);
+    assert.equal(isAllowedBrowserRequestUrl("file:///etc/passwd"), false);
+  });
+
+  it("blocks redirect hops in fetchWithCookieJar to disallowed hosts", async () => {
+    const called = [];
+    const mockFetch = async (url) => {
+      called.push(String(url));
+      return {
+        status: 302,
+        url: String(url),
+        headers: {
+          get: (k) => (String(k).toLowerCase() === "location" ? "http://127.0.0.1:8000/api/v1/servers" : null),
+          getSetCookie: () => []
+        },
+        text: async () => ""
+      };
+    };
+
+    await assert.rejects(
+      () => fetchWithCookieJar(mockFetch, "https://moodle26.technion.ac.il/mod/lti/launch.php?id=1", {}, []),
+      (err) => err.statusCode === 400 && err.code === "INVALID_URL"
+    );
+    assert.deepEqual(called, ["https://moodle26.technion.ac.il/mod/lti/launch.php?id=1"]);
+  });
+
+  it("returns HTTP 400 for /api/moodle, /api/webwork, /api/gradescope and SSE ERROR for /api/auth on disallowed URLs", async () => {
+    const { port, close } = await startTestServer();
+    try {
+      const mRes = await rawHttpRequest(port, {
+        method: "POST",
+        path: "/api/moodle",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ moodleUrl: "http://127.0.0.1:8000" })
+      });
+      assert.equal(mRes.statusCode, 400);
+
+      const wRes = await rawHttpRequest(port, {
+        method: "POST",
+        path: "/api/webwork",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ link: { url: "http://coolify:8080" } })
+      });
+      assert.equal(wRes.statusCode, 400);
+
+      const gRes = await rawHttpRequest(port, {
+        method: "POST",
+        path: "/api/gradescope",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ link: { url: "https://evil.example.com" } })
+      });
+      assert.equal(gRes.statusCode, 400);
+
+      const aRes = await rawHttpRequest(port, {
+        method: "POST",
+        path: "/api/auth",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ attemptId: "ssrf-test", moodleUrl: "http://192.168.1.1" })
+      });
+      assert.equal(aRes.statusCode, 200);
+      assert.match(aRes.headers["content-type"], /^text\/event-stream/i);
+      assert.match(aRes.body, /"type":"ERROR"/);
+      assert.match(aRes.body, /כתובת השרת אינה מורשית/);
     } finally {
       await close();
     }
