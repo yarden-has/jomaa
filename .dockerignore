@@ -1,0 +1,13 @@
+.git
+node_modules
+.venv
+.auth
+.cache
+output
+docs
+tests
+.agents
+.impeccable
+.github
+.env*
+*.md

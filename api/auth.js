@@ -1,5 +1,6 @@
 import { extractMoodleSesskey, applyMicrosoftLoginHint } from "./_lib/html-parsers.js";
 import { trySilentOidcRefresh } from "./moodle.js";
+import { acquireAuthSlot } from "./_lib/browser-pool.js";
 
 const ATTEMPT_TTL_MS = 60_000;
 const TWO_FA_TIMEOUT_MS = 40_000;
@@ -161,45 +162,6 @@ export function computePostApprovalDeadline({
   return currentDeadline;
 }
 
-async function launchAuthBrowser() {
-  const pw = await import("playwright-core");
-  const stealthArgs = ["--disable-blink-features=AutomationControlled"];
-  let linuxErr = null;
-  if (process.platform === "linux") {
-    try {
-      const chromiumPkg = await import("@sparticuz/chromium");
-      const chromium = chromiumPkg.default || chromiumPkg;
-      const executablePath = await chromium.executablePath();
-      if (executablePath) {
-        const cleanArgs = [
-          ...(chromium.args || []).map((a) =>
-            a === "--headless='shell'" ? "--headless=shell" : a
-          ),
-          ...stealthArgs
-        ];
-        return await pw.chromium.launch({
-          args: cleanArgs,
-          executablePath,
-          headless: true
-        });
-      }
-    } catch (err) {
-      linuxErr = err;
-      console.error("Sparticuz Chromium launch failed:", err);
-    }
-  }
-  for (const channel of ["msedge", "chrome", undefined]) {
-    try {
-      return await pw.chromium.launch({ channel, headless: true, args: stealthArgs });
-    } catch {
-      continue;
-    }
-  }
-  throw new Error(
-    `Could not launch headless Chromium for authentication.${linuxErr ? ` (${linuxErr.message || linuxErr})` : ""}`
-  );
-}
-
 function normalizeCookiesForPlaywright(cookies = []) {
   if (!Array.isArray(cookies)) return [];
   const valid = [];
@@ -256,11 +218,27 @@ export default async function authHandler(req, res) {
   res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
 
   let clientClosed = false;
-  req.on?.("close", () => {
+  let slotAcquired = false;
+  const queueAbortController = new AbortController();
+  const onClientDisconnect = () => {
     clientClosed = true;
-  });
+    if (!slotAcquired) {
+      queueAbortController.abort();
+    }
+  };
+  if (typeof res.on === "function") {
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        onClientDisconnect();
+      }
+    });
+  } else {
+    req.on?.("close", onClientDisconnect);
+  }
 
   const sendEvent = (payload) => {
     if (!clientClosed) {
@@ -283,13 +261,13 @@ export default async function authHandler(req, res) {
     }
   }, 2000);
 
-  let browser = null;
+  let slot = null;
   let context = null;
   try {
     const cleanMoodleUrl = moodleUrl.replace(/\/$/, "");
     const initialCookies = normalizeCookiesForPlaywright(cookies);
 
-    // 0. Fast Path: Try pure-fetch silent OIDC refresh before cold-starting Chromium
+    // 0. Fast Path: Try pure-fetch silent OIDC refresh before acquiring a Chromium slot
     if (initialCookies.length > 0) {
       sendEvent({ type: "STATUS", message: "בודק חיבור מהיר מול שרתי הטכניון..." });
       const silentRes = await trySilentOidcRefresh({
@@ -306,8 +284,48 @@ export default async function authHandler(req, res) {
     }
 
     sendEvent({ type: "STATUS", message: "פותח חיבור מאובטח לטכניון..." });
-    browser = await launchAuthBrowser();
-    context = await browser.newContext(buildAuthContextOptions(req, body));
+    try {
+      slot = await acquireAuthSlot({
+        contextOptions: buildAuthContextOptions(req, body),
+        signal: queueAbortController.signal,
+        onQueuePosition: (pos) => {
+          sendEvent({
+            type: "STATUS",
+            message: `עומס זמני בהתחברות — מיקומך בתור: ${pos}. נא להמתין...`
+          });
+        }
+      });
+      slotAcquired = true;
+      context = slot.context;
+    } catch (err) {
+      if (err?.name === "AbortError") {
+        if (!clientClosed && !res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+      if (err?.code === "AUTH_QUEUE_FULL") {
+        const message = "השרת בעומס רגעי, אנא נסה שוב בעוד כדקה.";
+        storeAuthAttempt(attemptId, { status: "error", error: message });
+        sendEvent({ type: "ERROR", error: message });
+        if (!clientClosed && !res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+      if (err?.code === "SERVER_DRAINING") {
+        const message = "השרת מתעדכן כרגע, אנא נסה שוב בעוד מספר שניות.";
+        storeAuthAttempt(attemptId, { status: "error", error: message });
+        sendEvent({ type: "ERROR", error: message });
+        if (!clientClosed && !res.writableEnded) {
+          res.end();
+        }
+        return;
+      }
+      throw err;
+    }
+
+    const functionHardDeadline = Date.now() + 120_000;
 
     if (initialCookies.length > 0) {
       await context.addCookies(initialCookies);
@@ -352,7 +370,6 @@ export default async function authHandler(req, res) {
     let notified2faCode = null;
     let notified2faPush = false;
 
-    const functionHardDeadline = Date.now() + 56_000;
     let deadline = functionHardDeadline;
 
     while (Date.now() < deadline) {
@@ -684,12 +701,8 @@ export default async function authHandler(req, res) {
     }
   } finally {
     clearInterval(keepAliveTimer);
-    if (browser) {
-      try {
-        await browser.close();
-      } catch {
-        // ignore close error
-      }
+    if (slot) {
+      await slot.release().catch(() => {});
     }
   }
 }
