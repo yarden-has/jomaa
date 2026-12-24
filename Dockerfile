@@ -12,6 +12,10 @@ RUN npm ci --omit=dev \
     && chmod -R o+rx /ms-playwright \
     && rm -rf /var/lib/apt/lists/*
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY server.js ./
 COPY api ./api
 COPY public ./public
