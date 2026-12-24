@@ -1,0 +1,92 @@
+name: CI & Deploy
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Run Node server & browser pool tests
+        run: npm test
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          pip install playwright beautifulsoup4 python-dotenv
+          playwright install --with-deps chromium
+
+      - name: Run Python unit tests
+        run: python tests/test_lib_units.py
+
+      - name: Run Python frontend E2E tests
+        run: python tests/test_frontend_e2e.py
+
+      - name: Build Docker image smoke check
+        run: docker build -t jomaa:ci .
+
+  deploy:
+    needs: test
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check deployment secrets
+        id: check
+        env:
+          TS_OAUTH_CLIENT_ID: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+          COOLIFY_WEBHOOK_URL: ${{ secrets.COOLIFY_WEBHOOK_URL }}
+          COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: |
+          missing=()
+          [ -z "$TS_OAUTH_CLIENT_ID" ] && missing+=("TS_OAUTH_CLIENT_ID")
+          [ -z "$TS_OAUTH_SECRET" ] && missing+=("TS_OAUTH_SECRET")
+          [ -z "$COOLIFY_WEBHOOK_URL" ] && missing+=("COOLIFY_WEBHOOK_URL")
+          [ -z "$COOLIFY_API_TOKEN" ] && missing+=("COOLIFY_API_TOKEN")
+
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::warning::Skipping Coolify deploy — missing repository secrets: ${missing[*]}"
+            echo "Deployment secrets are not configured yet. Add the following GitHub Actions secrets to enable automated Tailscale + Coolify deployment:"
+            for name in "${missing[@]}"; do
+              echo "  - $name"
+            done
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Connect to Tailscale
+        if: steps.check.outputs.ready == 'true'
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Trigger Coolify deploy webhook
+        if: steps.check.outputs.ready == 'true'
+        env:
+          COOLIFY_WEBHOOK_URL: ${{ secrets.COOLIFY_WEBHOOK_URL }}
+          COOLIFY_API_TOKEN: ${{ secrets.COOLIFY_API_TOKEN }}
+        run: curl -fsS -H "Authorization: Bearer $COOLIFY_API_TOKEN" "$COOLIFY_WEBHOOK_URL"

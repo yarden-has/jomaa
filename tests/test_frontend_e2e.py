@@ -1,9 +1,19 @@
 import json
+import sys
 from pathlib import Path
 from playwright.sync_api import Route, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 INDEX_HTML = ROOT / "public" / "index.html"
+
+
+def launch_test_chromium(p):
+    if sys.platform != "win32":
+        return p.chromium.launch(headless=True)
+    try:
+        return p.chromium.launch(channel="msedge", headless=True)
+    except Exception:
+        return p.chromium.launch(headless=True)
 
 
 def test_frontend_desktop_and_mobile():
@@ -222,7 +232,7 @@ def test_frontend_desktop_and_mobile():
     auth_poll_calls = {"count": 0}
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="msedge", headless=True)
+        browser = launch_test_chromium(p)
 
         # 1. Desktop Viewport Verification (1360x900)
         page = browser.new_page(viewport={"width": 1360, "height": 900})

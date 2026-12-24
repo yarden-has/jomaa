@@ -1,8 +1,18 @@
 import re
+import sys
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def launch_test_chromium(p):
+    if sys.platform != "win32":
+        return p.chromium.launch(headless=True)
+    try:
+        return p.chromium.launch(channel="msedge", headless=True)
+    except Exception:
+        return p.chromium.launch(headless=True)
 
 
 def strip_es_syntax(js_code: str) -> str:
@@ -16,7 +26,7 @@ def run_js_module_test(module_paths: list[Path], script_body: str):
     bundle_parts = [strip_es_syntax(p.read_text(encoding="utf-8")) for p in module_paths]
     bundle = "\n".join(bundle_parts) + "\n" + script_body
     with sync_playwright() as p:
-        browser = p.chromium.launch(channel="msedge", headless=True)
+        browser = launch_test_chromium(p)
         page = browser.new_page()
         res = page.evaluate(f"async () => {{ {bundle} }}")
         browser.close()
@@ -1184,7 +1194,7 @@ def test_webwork_missing_and_advance_tasks():
         """,
     )
     assert res["wwReducedFuture"]["open_state"] == "open"
-    assert res["wwReducedFuture"]["due_timestamp"] > res["wwReducedFuture"]["start_timestamp"] or res["wwReducedFuture"]["start_timestamp"] is None
+    assert res["wwReducedFuture"]["start_timestamp"] is None or res["wwReducedFuture"]["due_timestamp"] > res["wwReducedFuture"]["start_timestamp"]
     assert res["wwAnswersOpen"]["open_state"] == "open"
     assert res["wwAnswersOpen"]["due_iso"].startswith("2026-12-25")
     assert res["wwActiveReduced"]["open_state"] == "open"
