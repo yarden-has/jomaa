@@ -11,9 +11,9 @@ services:
     environment:
       PORT: "3000"
       TZ: "Asia/Jerusalem"
-      MAX_CONCURRENT_AUTH: "${MAX_CONCURRENT_AUTH:-5}"
+      MAX_CONCURRENT_AUTH: "${MAX_CONCURRENT_AUTH:-10}"
       MAX_AUTH_QUEUE: "${MAX_AUTH_QUEUE:-40}"
-      AUTH_LAUNCH_STAGGER_MS: "${AUTH_LAUNCH_STAGGER_MS:-350}"
+      AUTH_LAUNCH_STAGGER_MS: "${AUTH_LAUNCH_STAGGER_MS:-400}"
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:' + (process.env.PORT || 3000) + '/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
       interval: 30s
