@@ -185,6 +185,7 @@ export async function executeDirectGradescopeSync({
   const allAssignments = [];
   const seenTaskIds = new Set();
   const batchSize = 4;
+  let failedCourses = 0;
 
   for (let i = 0; i < matchedPairs.length; i += batchSize) {
     const batch = matchedPairs.slice(i, i + batchSize);
@@ -193,8 +194,8 @@ export async function executeDirectGradescopeSync({
         try {
           const safeUrl = assertAllowedExternalUrl(gsCourse.url);
           const cRes = await fetchWithCookieJar(fetchImpl, safeUrl, { method: "GET" }, cookieJar);
-          if (looksLikeGradescopeLoginPage(cRes.html, cRes.url)) {
-            return { assignments: [], cookies: cRes.cookieJar };
+          if (cRes.status >= 400 || looksLikeGradescopeLoginPage(cRes.html, cRes.url)) {
+            return { assignments: [], cookies: cRes.cookieJar, failed: true };
           }
           const parsed = parseGradescopeCoursePage(
             cRes.html,
@@ -207,14 +208,15 @@ export async function executeDirectGradescopeSync({
             },
             nowTs
           );
-          return { assignments: filterExcludedTasks(parsed), cookies: cRes.cookieJar };
+          return { assignments: filterExcludedTasks(parsed), cookies: cRes.cookieJar, failed: false };
         } catch {
-          return { assignments: [], cookies: [] };
+          return { assignments: [], cookies: [], failed: true };
         }
       })
     );
 
     for (const res of batchResults) {
+      if (res.failed) failedCourses += 1;
       for (const task of res.assignments) {
         const tid = task?.id ? String(task.id) : "";
         if (tid && seenTaskIds.has(tid)) continue;
@@ -227,6 +229,13 @@ export async function executeDirectGradescopeSync({
     }
   }
 
+  let warning;
+  if (gsCourses.length > 0 && Array.isArray(courses) && courses.length > 0 && matchedPairs.length === 0) {
+    warning = "החיבור ל-Gradescope הצליח, אך לא נמצאו קורסים תואמים לקורסים הפעילים ב-Moodle.";
+  } else if (failedCourses > 0 && allAssignments.length === 0) {
+    warning = "החיבור ל-Gradescope הצליח, אך טעינת המטלות מעמוד הקורס נכשלה.";
+  }
+
   if (typeof console !== "undefined" && typeof console.log === "function") {
     const gsSummary = gsCourses.slice(0, 10).map((c) => `${c.gs_course_id}:${c.shortname || c.name}`).join(", ");
     console.log(
@@ -237,6 +246,7 @@ export async function executeDirectGradescopeSync({
   return {
     assignments: allAssignments,
     cookies: cookieJar,
+    ...(warning ? { warning } : {}),
     matchedCourses: matchedPairs.map(({ gsCourse, moodleCourse }) => ({
       gs_course_id: gsCourse.gs_course_id,
       course_key: moodleCourse.course_key,

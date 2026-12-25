@@ -1191,8 +1191,18 @@ function extractTechnionCourseNumbers(text) {
   for (const m of raw.matchAll(/(?:^|[^0-9])(\d{4})[-.\s](\d{4})(?=[^0-9]|$)/g)) {
     nums.add(`${m[1]}${m[2]}`);
   }
-  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{7})(?=[^0-9]|$)/g)) {
-    nums.add(`0${m[1]}`);
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{7})(?:\/(\d{1,3}))?(?=[^0-9]|$)/g)) {
+    const d = m[1];
+    const variants = [`0${d}`];
+    if (d.startsWith("0")) {
+      variants.push(`${d.slice(0, 4)}0${d.slice(4)}`);
+    }
+    for (const v of variants) {
+      nums.add(v);
+      if (m[2]) {
+        nums.add(v.slice(0, 8 - m[2].length) + m[2]);
+      }
+    }
   }
   for (const m of raw.matchAll(/(?:^|[^0-9])(\d{6})(?:\/(\d{1,3}))?(?=[^0-9]|$)/g)) {
     const s = m[1];
