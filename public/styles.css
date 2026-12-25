@@ -1395,6 +1395,43 @@ select.compact-select,
   max-width: 56ch;
 }
 
+.app-footer {
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 20px max(24px, env(safe-area-inset-bottom));
+  display: flex;
+  justify-content: center;
+}
+
+.github-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-decoration: none;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+}
+
+.github-link-btn:hover,
+.github-link-btn:focus-visible {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-surface-elevated);
+}
+
+.github-icon {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
 /* Auth & 2FA Modal */
 .modal-backdrop {
   position: fixed;

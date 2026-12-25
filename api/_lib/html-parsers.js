@@ -1049,14 +1049,20 @@ export function parseGradescopeAccountCourses(html, baseUrl = "https://www.grade
   if (!raw) return [];
 
   // Identify courseList sections and associate any preceding role heading (Instructor vs Student)
-  const roleHeadingRe = /<h[1-6]\b[^>]*class=["'][^"']*courseList--roleHeading[^"']*["'][^>]*>([\s\S]*?)<\/h[1-6]>/gi;
+  // Real Gradescope /account uses <h2 class="pageHeading">Student Courses</h2> (and button.js-createNewCourse for staff)
+  // as well as courseList--roleHeading in some templates.
+  const isStaffPage = /class=["'][^"']*\bjs-createNewCourse\b[^"']*["']/i.test(raw);
+  const roleHeadingRe = /<h[1-6]\b[^>]*class=["'][^"']*(?:courseList--roleHeading|pageHeading)[^"']*["'][^>]*>([\s\S]*?)<\/h[1-6]>/gi;
   const roleHeadings = [];
   let rh;
   while ((rh = roleHeadingRe.exec(raw)) !== null) {
-    roleHeadings.push({
-      index: rh.index,
-      text: stripHtmlTags(rh[1]).toLowerCase()
-    });
+    const text = stripHtmlTags(rh[1]).toLowerCase();
+    if (text.includes("student") || text.includes("instructor")) {
+      roleHeadings.push({
+        index: rh.index,
+        text
+      });
+    }
   }
 
   const listOpenRe = /<div\b([^>]*)>/gi;
@@ -1085,7 +1091,7 @@ export function parseGradescopeAccountCourses(html, baseUrl = "https://www.grade
         depth++;
       }
     }
-    let role = "";
+    let role = isStaffPage ? "instructor" : "";
     for (const h of roleHeadings) {
       if (h.index < lo.index) {
         role = h.text;
@@ -1102,8 +1108,8 @@ export function parseGradescopeAccountCourses(html, baseUrl = "https://www.grade
 
   let sectionsToScan = [];
   if (courseListBlocks.length > 0) {
-    const hasRoleHeadings = roleHeadings.length > 0;
-    if (hasRoleHeadings) {
+    const hasRoleDistinction = roleHeadings.length > 0 || isStaffPage;
+    if (hasRoleDistinction) {
       const studentBlocks = courseListBlocks.filter((b) => b.role.includes("student"));
       sectionsToScan = studentBlocks.length > 0
         ? studentBlocks.map((b) => b.innerHtml)
@@ -1176,21 +1182,32 @@ function extractTechnionCourseNumbers(text) {
   const raw = String(text ?? "");
   const nums = new Set();
 
-  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{8})(?=[^0-9]|$)/g)) {
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{8})(?:\/(\d{1,3}))?(?=[^0-9]|$)/g)) {
     nums.add(m[1]);
+    if (m[2]) {
+      nums.add(m[1].slice(0, 8 - m[2].length) + m[2]);
+    }
   }
-  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{4})[-.](\d{4})(?=[^0-9]|$)/g)) {
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{4})[-.\s](\d{4})(?=[^0-9]|$)/g)) {
     nums.add(`${m[1]}${m[2]}`);
   }
   for (const m of raw.matchAll(/(?:^|[^0-9])(\d{7})(?=[^0-9]|$)/g)) {
     nums.add(`0${m[1]}`);
   }
-  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{6})(?=[^0-9]|$)/g)) {
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{6})(?:\/(\d{1,3}))?(?=[^0-9]|$)/g)) {
     const s = m[1];
-    nums.add(`0${s.slice(0, 3)}0${s.slice(3)}`);
+    const expanded = `0${s.slice(0, 3)}0${s.slice(3)}`;
+    nums.add(expanded);
+    if (m[2]) {
+      nums.add(expanded.slice(0, 8 - m[2].length) + m[2]);
+    }
   }
-  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{3})[-.](\d{3})(?=[^0-9]|$)/g)) {
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{3})[-.\s](\d{3})(?=[^0-9]|$)/g)) {
     nums.add(`0${m[1]}0${m[2]}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{5})(?=[^0-9]|$)/g)) {
+    const s = m[1];
+    nums.add(`00${s.slice(0, 2)}0${s.slice(2)}`);
   }
   return nums;
 }

@@ -1304,6 +1304,41 @@ def test_direct_gradescope_login_matching_and_sync():
         const mNameNum = matchGradescopeCourseToMoodle(parsedCourses[2], moodleCourses);
         const mUnmatched = matchGradescopeCourseToMoodle(parsedCourses[3], moodleCourses);
         const mPrefixed6 = matchGradescopeCourseToMoodle({ shortname: "CS234114", name: "Intro" }, moodleCourses);
+        const crossListedMoodle = [
+            { id: 757, course_key: "02340114", fullname: "מבוא למדעי המחשב מ'/ח' - 02340114/7" },
+            { id: 901, course_key: "00440252", fullname: "מערכות ספרתיות - 00440252" }
+        ];
+        const mCrossListed = matchGradescopeCourseToMoodle({ shortname: "234117", name: "Intro to CS H" }, crossListedMoodle);
+        const mSpaced6 = matchGradescopeCourseToMoodle({ shortname: "234 114", name: "Intro" }, crossListedMoodle);
+        const mFiveDigit = matchGradescopeCourseToMoodle({ shortname: "44252", name: "Digital Systems" }, crossListedMoodle);
+
+        // Real Gradescope /account markup uses h2.pageHeading + button.js-createNewCourse for staff+student users
+        const realGsAccountHtml = `
+          <div id="account-show">
+            <h1 class="pageHeading">Your Courses</h1>
+            <button class="js-createNewCourse">Create Course</button>
+            <div class="courseList">
+              <div class="courseList--term">Winter 2026</div>
+              <div class="courseList--coursesForTerm">
+                <a class="courseBox" href="/courses/888001">
+                  <h3 class="courseBox--shortname">02340114</h3>
+                  <div class="courseBox--name">TA Section</div>
+                </a>
+              </div>
+            </div>
+            <h2 class="pageHeading">Student Courses</h2>
+            <div class="courseList">
+              <div class="courseList--term">Winter 2026</div>
+              <div class="courseList--coursesForTerm">
+                <a class="courseBox" href="/courses/888002">
+                  <h3 class="courseBox--shortname">01040064</h3>
+                  <div class="courseBox--name">Algebra 1m1</div>
+                </a>
+              </div>
+            </div>
+          </div>
+        `;
+        const parsedRealAccount = parseGradescopeAccountCourses(realGsAccountHtml, "https://www.gradescope.com/account");
 
         const coursePage777111 = `
           <table id="assignments-student-table">
@@ -1449,21 +1484,38 @@ def test_direct_gradescope_login_matching_and_sync():
             nowTs
         });
 
+        // 4. Missing password must refuse to sync even if Gradescope cookies exist
+        let noPassFetchCalled = false;
+        const noPassRes = await executeDirectGradescopeSync({
+            cookies: freshRes.cookies,
+            email: "student@campus.technion.ac.il",
+            password: "",
+            courses: moodleCourses,
+            fetchImpl: async () => { noPassFetchCalled = true; throw new Error("Should not fetch without password"); },
+            nowTs
+        });
+
         return {
             loginForm,
             parsedCourses,
+            parsedRealAccount,
             m6,
             m8,
             mNameNum,
             mUnmatched,
             mPrefixed6,
+            mCrossListed,
+            mSpaced6,
+            mFiveDigit,
             freshCalls,
             capturedPostBody,
             capturedPostHeaders,
             freshRes,
             reuseCalls,
             reuseRes,
-            badPassRes
+            badPassRes,
+            noPassRes,
+            noPassFetchCalled
         };
         """,
     )
@@ -1481,6 +1533,11 @@ def test_direct_gradescope_login_matching_and_sync():
     assert res["mNameNum"]["course_key"] == "02340218"
     assert res["mUnmatched"] is None
     assert res["mPrefixed6"]["course_key"] == "02340114"
+    assert res["mCrossListed"]["course_key"] == "02340114"
+    assert res["mSpaced6"]["course_key"] == "02340114"
+    assert res["mFiveDigit"]["course_key"] == "00440252"
+    assert len(res["parsedRealAccount"]) == 1
+    assert res["parsedRealAccount"][0]["gs_course_id"] == "888002"
 
     assert "POST https://www.gradescope.com/login" in res["freshCalls"]
     assert "authenticity_token=csrf_tok_123%2Babc%3D%3D" in res["capturedPostBody"]
@@ -1507,6 +1564,8 @@ def test_direct_gradescope_login_matching_and_sync():
 
     assert res["badPassRes"]["authError"] is True
     assert res["badPassRes"]["assignments"] == []
+    assert res["noPassFetchCalled"] is False
+    assert res["noPassRes"]["assignments"] == []
 
 
 if __name__ == "__main__":
