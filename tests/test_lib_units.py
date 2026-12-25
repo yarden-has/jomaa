@@ -1311,6 +1311,14 @@ def test_direct_gradescope_login_matching_and_sync():
         const mCrossListed = matchGradescopeCourseToMoodle({ shortname: "234117", name: "Intro to CS H" }, crossListedMoodle);
         const mSpaced6 = matchGradescopeCourseToMoodle({ shortname: "234 114", name: "Intro" }, crossListedMoodle);
         const mFiveDigit = matchGradescopeCourseToMoodle({ shortname: "44252", name: "Digital Systems" }, crossListedMoodle);
+        const mSevenDigitLeadingZero = matchGradescopeCourseToMoodle(
+            { shortname: "0234114/7 Winter 2026-27", name: "Introduction to CS in C" },
+            crossListedMoodle
+        );
+        const mSevenDigitSlashVariant = matchGradescopeCourseToMoodle(
+            { shortname: "0234114/7 Winter 2026-27", name: "Introduction to CS in C" },
+            [{ id: 758, course_key: "02340117", fullname: "מבוא למדעי המחשב ח' - 02340117" }]
+        );
 
         // Real Gradescope /account markup uses h2.pageHeading + button.js-createNewCourse for staff+student users
         const realGsAccountHtml = `
@@ -1495,6 +1503,16 @@ def test_direct_gradescope_login_matching_and_sync():
             nowTs
         });
 
+        // 5. Unmatched courses must surface a clear non-blocking warning instead of failing silently
+        const unmatchedSyncRes = await executeDirectGradescopeSync({
+            cookies: freshRes.cookies,
+            email: "student@campus.technion.ac.il",
+            password: "gs-secret-password",
+            courses: [{ id: 999, course_key: "09990999", fullname: "קורס אחר לגמרי - 09990999" }],
+            fetchImpl: mockFetchReuse,
+            nowTs
+        });
+
         return {
             loginForm,
             parsedCourses,
@@ -1507,6 +1525,8 @@ def test_direct_gradescope_login_matching_and_sync():
             mCrossListed,
             mSpaced6,
             mFiveDigit,
+            mSevenDigitLeadingZero,
+            mSevenDigitSlashVariant,
             freshCalls,
             capturedPostBody,
             capturedPostHeaders,
@@ -1515,7 +1535,8 @@ def test_direct_gradescope_login_matching_and_sync():
             reuseRes,
             badPassRes,
             noPassRes,
-            noPassFetchCalled
+            noPassFetchCalled,
+            unmatchedSyncRes
         };
         """,
     )
@@ -1536,6 +1557,8 @@ def test_direct_gradescope_login_matching_and_sync():
     assert res["mCrossListed"]["course_key"] == "02340114"
     assert res["mSpaced6"]["course_key"] == "02340114"
     assert res["mFiveDigit"]["course_key"] == "00440252"
+    assert res["mSevenDigitLeadingZero"]["course_key"] == "02340114"
+    assert res["mSevenDigitSlashVariant"]["course_key"] == "02340117"
     assert len(res["parsedRealAccount"]) == 1
     assert res["parsedRealAccount"][0]["gs_course_id"] == "888002"
 
@@ -1566,6 +1589,9 @@ def test_direct_gradescope_login_matching_and_sync():
     assert res["badPassRes"]["assignments"] == []
     assert res["noPassFetchCalled"] is False
     assert res["noPassRes"]["assignments"] == []
+    assert res["unmatchedSyncRes"]["assignments"] == []
+    assert res["unmatchedSyncRes"].get("warning")
+    assert "Gradescope" in res["unmatchedSyncRes"]["warning"]
 
 
 if __name__ == "__main__":
