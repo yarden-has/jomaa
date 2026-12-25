@@ -305,7 +305,10 @@ export function createAppServer(options = {}) {
 
       const ext = path.extname(resolvedFile).toLowerCase();
       const contentType = MIME_TYPES[ext] || "application/octet-stream";
-      const cacheControl = ext === ".html" ? "no-cache" : "public, max-age=3600";
+      const cacheControl =
+        ext === ".html" || ext === ".js" || ext === ".mjs" || ext === ".css"
+          ? "no-cache"
+          : "public, max-age=3600";
 
       res.statusCode = 200;
       res.setHeader("Content-Type", contentType);

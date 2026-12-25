@@ -58,6 +58,15 @@ export async function executeDirectGradescopeSync({
   let accountHtml = "";
   let accountUrl = `${GRADESCOPE_ORIGIN}/account`;
 
+  if (!cleanEmail || !cleanPassword) {
+    return {
+      assignments: [],
+      cookies: stripGradescopeCookies(cookieJar),
+      authError: true,
+      warning: "נדרשים אימייל טכניוני וסיסמת Gradescope כדי לסנכרן מטלות מ-Gradescope."
+    };
+  }
+
   // 1. Fast path: reuse existing Gradescope cookies if still authenticated
   if (hasGradescopeSessionCookies(cookieJar)) {
     const accRes = await fetchWithCookieJar(
@@ -79,15 +88,6 @@ export async function executeDirectGradescopeSync({
 
   // 2. Direct login via gradescope.com/login when session is missing or expired
   if (!accountHtml) {
-    if (!cleanEmail || !cleanPassword) {
-      return {
-        assignments: [],
-        cookies: cookieJar,
-        authError: true,
-        warning: "נדרשים אימייל טכניוני וסיסמת Gradescope כדי לסנכרן מטלות מ-Gradescope."
-      };
-    }
-
     cookieJar = stripGradescopeCookies(cookieJar);
     const loginUrl = `${GRADESCOPE_ORIGIN}/login`;
     const loginPageRes = await fetchWithCookieJar(fetchImpl, loginUrl, { method: "GET" }, cookieJar);
@@ -225,6 +225,13 @@ export async function executeDirectGradescopeSync({
         cookieJar = res.cookies;
       }
     }
+  }
+
+  if (typeof console !== "undefined" && typeof console.log === "function") {
+    const gsSummary = gsCourses.slice(0, 10).map((c) => `${c.gs_course_id}:${c.shortname || c.name}`).join(", ");
+    console.log(
+      `[gradescope] direct sync: accountCourses=${gsCourses.length} matched=${matchedPairs.length}/${Array.isArray(courses) ? courses.length : 0} assignments=${allAssignments.length}${gsSummary ? ` courses=[${gsSummary}]` : ""}`
+    );
   }
 
   return {

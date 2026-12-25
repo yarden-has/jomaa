@@ -402,10 +402,16 @@ describe("server.js", () => {
       const jsRes = await rawHttpRequest(port, { path: "/app.js" });
       assert.equal(jsRes.statusCode, 200);
       assert.match(jsRes.headers["content-type"], /^application\/javascript/i);
+      assert.equal(jsRes.headers["cache-control"], "no-cache");
+
+      const jsVersionedRes = await rawHttpRequest(port, { path: "/app.js?v=2" });
+      assert.equal(jsVersionedRes.statusCode, 200);
+      assert.match(jsVersionedRes.headers["content-type"], /^application\/javascript/i);
 
       const cssRes = await rawHttpRequest(port, { path: "/styles.css" });
       assert.equal(cssRes.statusCode, 200);
       assert.match(cssRes.headers["content-type"], /^text\/css/i);
+      assert.equal(cssRes.headers["cache-control"], "no-cache");
     } finally {
       await close();
     }

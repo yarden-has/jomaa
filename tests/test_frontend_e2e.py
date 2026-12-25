@@ -250,11 +250,12 @@ def test_frontend_desktop_and_mobile():
 
         def handle_route(route: Route):
             url = route.request.url
-            if url.endswith("/public/") or url.endswith("/index.html"):
+            path_only = url.split("?", 1)[0]
+            if path_only.endswith("/public/") or path_only.endswith("/index.html"):
                 route.fulfill(status=200, content_type="text/html; charset=utf-8", body=INDEX_HTML.read_text(encoding="utf-8"))
-            elif url.endswith("/styles.css"):
+            elif path_only.endswith("/styles.css"):
                 route.fulfill(status=200, content_type="text/css; charset=utf-8", body=(ROOT / "public" / "styles.css").read_text(encoding="utf-8"))
-            elif url.endswith("/app.js"):
+            elif path_only.endswith("/app.js"):
                 route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=(ROOT / "public" / "app.js").read_text(encoding="utf-8"))
             elif "/api/moodle" in url:
                 route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_moodle_payload))
@@ -700,11 +701,12 @@ def test_direct_gradescope_auth_modal_and_sync():
 
         def handle_route(route: Route):
             url = route.request.url
-            if url.endswith("/index.html"):
+            path_only = url.split("?", 1)[0]
+            if path_only.endswith("/index.html"):
                 route.fulfill(status=200, content_type="text/html; charset=utf-8", body=INDEX_HTML.read_text(encoding="utf-8"))
-            elif url.endswith("/styles.css"):
+            elif path_only.endswith("/styles.css"):
                 route.fulfill(status=200, content_type="text/css; charset=utf-8", body=(ROOT / "public" / "styles.css").read_text(encoding="utf-8"))
-            elif url.endswith("/app.js"):
+            elif path_only.endswith("/app.js"):
                 route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=(ROOT / "public" / "app.js").read_text(encoding="utf-8"))
             elif "/api/moodle" in url:
                 route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_moodle_payload))
@@ -773,9 +775,16 @@ def test_direct_gradescope_auth_modal_and_sync():
         assert "גיליון 1" in page.locator(".course-card").first.inner_text()
         assert "Direct GS Task" not in page.locator("#coursesContainer").inner_text()
 
-        # 2. Open Auth Modal, enter Gradescope password, verify optional & LTR, submit
+        # Verify GitHub link button exists on the main page
+        gh_link = page.locator("#githubRepoLink")
+        assert gh_link.is_visible() is True
+        assert gh_link.get_attribute("href") == "https://github.com/yarden-has/jomaa"
+        assert gh_link.get_attribute("target") == "_blank"
+
+        # 2. Open Auth Modal, enter Gradescope password, verify optional & LTR & no Moodle-password fallback text, submit
         page.locator("#openAuthModalBtn").click()
         page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
+        assert "סיסמת Moodle" not in page.locator("#authCredentialsView").inner_text()
         gs_input = page.locator("#gradescopePasswordInput")
         assert gs_input.is_visible() is True
         assert gs_input.get_attribute("required") is None
