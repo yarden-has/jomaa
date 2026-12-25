@@ -291,6 +291,7 @@ def test_frontend_desktop_and_mobile():
 
         # Configure optional Gradescope password via Auth Modal before syncing
         page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
         assert page.locator("#gradescopePasswordInput").get_attribute("required") is None
         assert page.locator("#gradescopePasswordInput").get_attribute("dir") == "ltr"
         page.locator("#techEmailInput").fill("student@campus.technion.ac.il")
@@ -774,6 +775,7 @@ def test_direct_gradescope_auth_modal_and_sync():
 
         # 2. Open Auth Modal, enter Gradescope password, verify optional & LTR, submit
         page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
         gs_input = page.locator("#gradescopePasswordInput")
         assert gs_input.is_visible() is True
         assert gs_input.get_attribute("required") is None
@@ -798,8 +800,9 @@ def test_direct_gradescope_auth_modal_and_sync():
         assert gs_link_href == "https://www.gradescope.com/courses/777111/assignments/1001"
 
         # 3. Reload page and confirm Gradescope password persisted encrypted & prefills modal
-        page.reload(wait_until="domcontentloaded")
+        page.reload(wait_until="load")
         page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
         assert page.locator("#gradescopePasswordInput").input_value() == "gs-pass-99"
         page.locator("#closeAuthModalBtn").click()
 
@@ -815,6 +818,7 @@ def test_direct_gradescope_auth_modal_and_sync():
         before_clear_reqs = len(gs_requests)
         page.evaluate("() => localStorage.removeItem('technion_login_guard_v1')")
         page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
         page.locator("#gradescopePasswordInput").fill("")
         page.locator("#submitAuthBtn").click()
         page.wait_for_function("() => document.getElementById('authModal').getAttribute('data-open') === 'false'", timeout=5000)
@@ -831,8 +835,9 @@ def test_direct_gradescope_auth_modal_and_sync():
                 fallback: true
             }));
         }""")
-        page.reload(wait_until="domcontentloaded")
+        page.reload(wait_until="load")
         page.locator("#openAuthModalBtn").click()
+        page.wait_for_selector('#authModal[data-open="true"]', timeout=5000)
         assert page.locator("#techEmailInput").input_value() == "legacy@campus.technion.ac.il"
         assert page.locator("#techPasswordInput").input_value() == "legacy-moodle-pass"
         assert page.locator("#gradescopePasswordInput").input_value() == ""
