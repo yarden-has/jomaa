@@ -1,7 +1,16 @@
 import { fetchWithCookieJar } from "./_lib/cookies.js";
-import { parseLtiLaunchForm, parseGradescopeCoursePage, resolveRelativeUrl } from "./_lib/html-parsers.js";
+import {
+  parseLtiLaunchForm,
+  parseGradescopeCoursePage,
+  parseGradescopeLoginForm,
+  parseGradescopeAccountCourses,
+  matchGradescopeCourseToMoodle,
+  resolveRelativeUrl
+} from "./_lib/html-parsers.js";
 import { filterExcludedTasks } from "./_lib/task-filters.js";
 import { assertAllowedExternalUrl } from "./_lib/url-safety.js";
+
+const GRADESCOPE_ORIGIN = "https://www.gradescope.com";
 
 function looksLikeGradescopeCoursePage(html) {
   const s = String(html || "");
@@ -10,6 +19,223 @@ function looksLikeGradescopeCoursePage(html) {
 
 function isOnGradescopeCourseUrl(url) {
   return /gradescope\.com\/courses\/\d+/i.test(String(url || ""));
+}
+
+function looksLikeGradescopeLoginPage(html, url) {
+  const u = String(url || "").toLowerCase();
+  const s = String(html || "");
+  if (u.includes("/login")) return true;
+  return /name=["']session\[email\]["']|id=["']session_email["']/i.test(s);
+}
+
+function hasGradescopeSessionCookies(cookies = []) {
+  return Array.isArray(cookies) && cookies.some((c) => {
+    if (!c || !c.name || !c.value) return false;
+    const dom = String(c.domain || "").toLowerCase();
+    return dom === "gradescope.com" || dom.endsWith(".gradescope.com");
+  });
+}
+
+function stripGradescopeCookies(cookies = []) {
+  if (!Array.isArray(cookies)) return [];
+  return cookies.filter((c) => {
+    const dom = String(c?.domain || "").toLowerCase();
+    return dom !== "gradescope.com" && !dom.endsWith(".gradescope.com");
+  });
+}
+
+export async function executeDirectGradescopeSync({
+  cookies = [],
+  email = "",
+  password = "",
+  courses = [],
+  fetchImpl = globalThis.fetch,
+  nowTs = Math.floor(Date.now() / 1000)
+}) {
+  const cleanEmail = String(email || "").trim();
+  const cleanPassword = String(password || "");
+  let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
+  let accountHtml = "";
+  let accountUrl = `${GRADESCOPE_ORIGIN}/account`;
+
+  // 1. Fast path: reuse existing Gradescope cookies if still authenticated
+  if (hasGradescopeSessionCookies(cookieJar)) {
+    const accRes = await fetchWithCookieJar(
+      fetchImpl,
+      `${GRADESCOPE_ORIGIN}/account`,
+      { method: "GET" },
+      cookieJar
+    );
+    cookieJar = accRes.cookieJar;
+    if (
+      accRes.status < 400 &&
+      !looksLikeGradescopeLoginPage(accRes.html, accRes.url) &&
+      (String(accRes.url || "").includes("/account") || /courseList|courseBox/i.test(accRes.html))
+    ) {
+      accountHtml = accRes.html;
+      accountUrl = accRes.url || accountUrl;
+    }
+  }
+
+  // 2. Direct login via gradescope.com/login when session is missing or expired
+  if (!accountHtml) {
+    if (!cleanEmail || !cleanPassword) {
+      return {
+        assignments: [],
+        cookies: cookieJar,
+        authError: true,
+        warning: "נדרשים אימייל טכניוני וסיסמת Gradescope כדי לסנכרן מטלות מ-Gradescope."
+      };
+    }
+
+    cookieJar = stripGradescopeCookies(cookieJar);
+    const loginUrl = `${GRADESCOPE_ORIGIN}/login`;
+    const loginPageRes = await fetchWithCookieJar(fetchImpl, loginUrl, { method: "GET" }, cookieJar);
+    cookieJar = loginPageRes.cookieJar;
+
+    const form = parseGradescopeLoginForm(loginPageRes.html);
+    if (!form || !form.authenticityToken) {
+      return {
+        assignments: [],
+        cookies: cookieJar,
+        authError: true,
+        warning: "לא ניתן היה לטעון את טופס ההתחברות של Gradescope."
+      };
+    }
+
+    const postUrl = assertAllowedExternalUrl(resolveRelativeUrl(loginPageRes.url || loginUrl, form.actionUrl));
+    const params = new URLSearchParams();
+    for (const [k, v] of Object.entries(form.fields || {})) {
+      if (k !== "session[remember_me]") {
+        params.append(k, v);
+      }
+    }
+    if (!params.has("authenticity_token")) {
+      params.append("authenticity_token", form.authenticityToken);
+    }
+    params.set("session[email]", cleanEmail);
+    params.set("session[password]", cleanPassword);
+    params.set("session[remember_me]", "1");
+    params.set("commit", "Log In");
+
+    const postRes = await fetchWithCookieJar(
+      fetchImpl,
+      postUrl,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Origin: GRADESCOPE_ORIGIN,
+          Referer: loginUrl
+        },
+        body: params.toString()
+      },
+      cookieJar
+    );
+    cookieJar = postRes.cookieJar;
+
+    if (postRes.status >= 400 || looksLikeGradescopeLoginPage(postRes.html, postRes.url)) {
+      return {
+        assignments: [],
+        cookies: stripGradescopeCookies(cookieJar),
+        authError: true,
+        warning: "ההתחברות ל-Gradescope נכשלה. בדוק שסיסמת ה-Gradescope והאימייל הטכניוני נכונים."
+      };
+    }
+
+    if (String(postRes.url || "").includes("/account") || /courseList|courseBox/i.test(postRes.html)) {
+      accountHtml = postRes.html;
+      accountUrl = postRes.url || accountUrl;
+    } else {
+      const accRes = await fetchWithCookieJar(
+        fetchImpl,
+        `${GRADESCOPE_ORIGIN}/account`,
+        { method: "GET" },
+        cookieJar
+      );
+      cookieJar = accRes.cookieJar;
+      if (accRes.status >= 400 || looksLikeGradescopeLoginPage(accRes.html, accRes.url)) {
+        return {
+          assignments: [],
+          cookies: stripGradescopeCookies(cookieJar),
+          authError: true,
+          warning: "ההתחברות ל-Gradescope נכשלה. בדוק שסיסמת ה-Gradescope והאימייל הטכניוני נכונים."
+        };
+      }
+      accountHtml = accRes.html;
+      accountUrl = accRes.url || accountUrl;
+    }
+  }
+
+  // 3. Parse student courses & match against active Moodle courses (newest term wins; skip unmatched)
+  const gsCourses = parseGradescopeAccountCourses(accountHtml, accountUrl);
+  const matchedPairs = [];
+  const seenMoodleKeys = new Set();
+
+  for (const gsCourse of gsCourses) {
+    const matchedMoodle = matchGradescopeCourseToMoodle(gsCourse, courses);
+    if (!matchedMoodle) continue;
+    const moodleKey = String(matchedMoodle.course_key || matchedMoodle.id || "");
+    if (!moodleKey || seenMoodleKeys.has(moodleKey)) continue;
+    seenMoodleKeys.add(moodleKey);
+    matchedPairs.push({ gsCourse, moodleCourse: matchedMoodle });
+  }
+
+  // 4. Fetch matched Gradescope course pages in batches of 4
+  const allAssignments = [];
+  const seenTaskIds = new Set();
+  const batchSize = 4;
+
+  for (let i = 0; i < matchedPairs.length; i += batchSize) {
+    const batch = matchedPairs.slice(i, i + batchSize);
+    const batchResults = await Promise.all(
+      batch.map(async ({ gsCourse, moodleCourse }) => {
+        try {
+          const safeUrl = assertAllowedExternalUrl(gsCourse.url);
+          const cRes = await fetchWithCookieJar(fetchImpl, safeUrl, { method: "GET" }, cookieJar);
+          if (looksLikeGradescopeLoginPage(cRes.html, cRes.url)) {
+            return { assignments: [], cookies: cRes.cookieJar };
+          }
+          const parsed = parseGradescopeCoursePage(
+            cRes.html,
+            cRes.url || safeUrl,
+            {
+              course_id: moodleCourse.id ?? null,
+              course_key: moodleCourse.course_key,
+              course_name: moodleCourse.fullname || moodleCourse.shortname || gsCourse.name || "",
+              launch_url: null
+            },
+            nowTs
+          );
+          return { assignments: filterExcludedTasks(parsed), cookies: cRes.cookieJar };
+        } catch {
+          return { assignments: [], cookies: [] };
+        }
+      })
+    );
+
+    for (const res of batchResults) {
+      for (const task of res.assignments) {
+        const tid = task?.id ? String(task.id) : "";
+        if (tid && seenTaskIds.has(tid)) continue;
+        if (tid) seenTaskIds.add(tid);
+        allAssignments.push(task);
+      }
+      if (Array.isArray(res.cookies) && res.cookies.length > 0) {
+        cookieJar = res.cookies;
+      }
+    }
+  }
+
+  return {
+    assignments: allAssignments,
+    cookies: cookieJar,
+    matchedCourses: matchedPairs.map(({ gsCourse, moodleCourse }) => ({
+      gs_course_id: gsCourse.gs_course_id,
+      course_key: moodleCourse.course_key,
+      course_name: moodleCourse.fullname || moodleCourse.shortname || gsCourse.name || ""
+    }))
+  };
 }
 
 export async function executeGradescopeSync({
@@ -127,11 +353,20 @@ export default async function gradescopeHandler(req, res) {
 
   try {
     const body = typeof req.body === "string" ? JSON.parse(req.body || "{}") : (req.body || {});
-    const { cookies = [], link = null } = body;
+    const { cookies = [], link = null, email = "", password = "", courses = [] } = body;
+
+    if (email && password) {
+      const result = await executeDirectGradescopeSync({ cookies, email, password, courses });
+      res.statusCode = 200;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(JSON.stringify(result));
+      return;
+    }
+
     if (!link) {
       res.statusCode = 400;
       res.setHeader("Content-Type", "application/json; charset=utf-8");
-      res.end(JSON.stringify({ error: "MISSING_LINK" }));
+      res.end(JSON.stringify({ error: "MISSING_CREDENTIALS_OR_LINK" }));
       return;
     }
 

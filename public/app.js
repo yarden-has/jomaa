@@ -16,6 +16,7 @@ let state = {
   assignments: [],
   fetchedAt: null,
   userEmail: "",
+  gradescopePassword: "",
   activeStatusChip: "open_incomplete", // Default: only open tasks without a submission
   selectedCourses: null, // null = all courses selected; Set<string> = specific course_keys selected
   dueFilter: "all",
@@ -153,9 +154,57 @@ async function sha256Hex(text) {
   return String(h >>> 0);
 }
 
-async function encryptLocalCreds(email, password) {
+function isGradescopeCookie(cookie) {
+  const dom = String(cookie?.domain || "").toLowerCase().replace(/^\./, "");
+  return dom === "gradescope.com" || dom.endsWith(".gradescope.com");
+}
+
+function stripGradescopeCookiesFromList(cookies = []) {
+  if (!Array.isArray(cookies)) return [];
+  return cookies.filter((c) => !isGradescopeCookie(c));
+}
+
+function mergeClientCookieJars(existing = [], incoming = []) {
+  const map = new Map();
+  for (const c of [...(Array.isArray(existing) ? existing : []), ...(Array.isArray(incoming) ? incoming : [])]) {
+    if (!c || !c.name) continue;
+    const domain = String(c.domain || "").toLowerCase().replace(/^\./, "");
+    const path = c.path || "/";
+    const key = `${domain}|${path}|${c.name}`;
+    map.set(key, {
+      ...c,
+      domain: c.domain || domain,
+      path
+    });
+  }
+  return Array.from(map.values());
+}
+
+function parseDecryptedCredsPayload(plainText, stored) {
+  if (stored?.v === 2) {
+    try {
+      const parsed = JSON.parse(plainText);
+      if (parsed && typeof parsed === "object") {
+        return {
+          email: stored.email,
+          password: typeof parsed.password === "string" ? parsed.password : "",
+          gradescopePassword: typeof parsed.gradescopePassword === "string" ? parsed.gradescopePassword : ""
+        };
+      }
+    } catch {
+      // Fall through to legacy plain-password handling
+    }
+  }
+  return { email: stored.email, password: plainText, gradescopePassword: "" };
+}
+
+async function encryptLocalCreds(email, password, gradescopePassword = "") {
+  const secretPayload = JSON.stringify({
+    password: String(password || ""),
+    gradescopePassword: String(gradescopePassword || "")
+  });
   if (!globalThis.crypto?.subtle) {
-    return { email, enc: btoa(encodeURIComponent(password)), fallback: true };
+    return { v: 2, email, enc: btoa(encodeURIComponent(secretPayload)), fallback: true };
   }
   const keyMaterial = await crypto.subtle.importKey(
     "raw",
@@ -180,9 +229,10 @@ async function encryptLocalCreds(email, password) {
   const cipherBuf = await crypto.subtle.encrypt(
     { name: "AES-GCM", iv },
     key,
-    new TextEncoder().encode(password)
+    new TextEncoder().encode(secretPayload)
   );
   return {
+    v: 2,
     email,
     iv: Array.from(iv),
     cipher: Array.from(new Uint8Array(cipherBuf))
@@ -192,10 +242,10 @@ async function encryptLocalCreds(email, password) {
 async function decryptLocalCreds(stored) {
   if (!stored || !stored.email) return null;
   if (stored.fallback && stored.enc) {
-    return { email: stored.email, password: decodeURIComponent(atob(stored.enc)) };
+    return parseDecryptedCredsPayload(decodeURIComponent(atob(stored.enc)), stored);
   }
   if (!globalThis.crypto?.subtle || !Array.isArray(stored.iv) || !Array.isArray(stored.cipher)) {
-    return { email: stored.email, password: "" };
+    return { email: stored.email, password: "", gradescopePassword: "" };
   }
   try {
     const keyMaterial = await crypto.subtle.importKey(
@@ -222,9 +272,9 @@ async function decryptLocalCreds(stored) {
       key,
       new Uint8Array(stored.cipher)
     );
-    return { email: stored.email, password: new TextDecoder().decode(plainBuf) };
+    return parseDecryptedCredsPayload(new TextDecoder().decode(plainBuf), stored);
   } catch {
-    return { email: stored.email, password: "" };
+    return { email: stored.email, password: "", gradescopePassword: "" };
   }
 }
 
@@ -745,6 +795,8 @@ async function runSync() {
   const moodleCalProp = localStorage.getItem(STORAGE_KEYS.CAL_PROP) || "";
   const savedCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
   const hintEmail = state.userEmail || savedCreds?.email || "";
+  const gradescopePassword = state.gradescopePassword || savedCreds?.gradescopePassword || "";
+  let gradescopeWarning = "";
 
   try {
     setSyncBanner(true, "מסנכרן מטלות וקורסים מול Moodle...");
@@ -772,7 +824,7 @@ async function runSync() {
     }
 
     const moodleData = await moodleResp.json();
-    cookies = moodleData.cookies || cookies;
+    cookies = mergeClientCookieJars(cookies, moodleData.cookies || []);
     saveJson(STORAGE_KEYS.COOKIES, cookies);
     if (moodleData.moodleCalProp) {
       try {
@@ -796,7 +848,7 @@ async function runSync() {
 
     const hadCachedTasks = state.assignments.length > 0;
     const wwLinks = moodleData.webworkLinks || [];
-    const gsLinks = moodleData.gradescopeLinks || [];
+    const hasDirectGradescope = Boolean(gradescopePassword && hintEmail);
 
     // On a cold start (empty dashboard), render verified Moodle tasks immediately so subsequent external tasks are only added.
     // On a reload (cached tasks already visible), wait for external tools and commit atomically to prevent flicker/disappearing rows.
@@ -806,9 +858,9 @@ async function runSync() {
       renderDashboard();
     }
 
-    // Step 2: Fetch WeBWorK & Gradescope courses in parallel
+    // Step 2: Fetch WeBWorK & direct Gradescope courses in parallel
     const syncExternalTool = async (endpoint, links) => {
-      if (!links.length) return [];
+      if (!links.length) return { tasks: [], cookies: [] };
       const results = await Promise.all(
         links.map(async (link) => {
           try {
@@ -825,6 +877,7 @@ async function runSync() {
         })
       );
       const tasks = [];
+      let mergedCookies = [];
       const seenTaskIds = new Set();
       for (const res of results) {
         if (Array.isArray(res.assignments)) {
@@ -837,25 +890,83 @@ async function runSync() {
           }
         }
         if (Array.isArray(res.cookies) && res.cookies.length > 0) {
-          cookies = res.cookies;
+          mergedCookies = mergeClientCookieJars(mergedCookies, res.cookies);
         }
       }
-      return tasks;
+      return { tasks, cookies: mergedCookies };
     };
 
-    if (wwLinks.length > 0 || gsLinks.length > 0) {
+    const syncDirectGradescope = async () => {
+      if (!hasDirectGradescope) return { tasks: [], cookies: [], warning: "" };
+      try {
+        const resp = await fetch("/api/gradescope", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            cookies,
+            email: hintEmail,
+            password: gradescopePassword,
+            courses: state.courses
+          })
+        });
+        if (!resp.ok) {
+          return {
+            tasks: [],
+            cookies: [],
+            warning: `שגיאה בסנכרון מול Gradescope (${resp.status})`
+          };
+        }
+        const res = await resp.json();
+        const tasks = [];
+        const seenTaskIds = new Set();
+        if (Array.isArray(res.assignments)) {
+          for (const t of res.assignments) {
+            if (isExcludedClientTask(t)) continue;
+            const tid = t?.id ? String(t.id) : "";
+            if (tid && seenTaskIds.has(tid)) continue;
+            if (tid) seenTaskIds.add(tid);
+            tasks.push(t);
+          }
+        }
+        return {
+          tasks,
+          cookies: Array.isArray(res.cookies) ? res.cookies : [],
+          authError: Boolean(res.authError),
+          warning: res.warning || ""
+        };
+      } catch {
+        return {
+          tasks: [],
+          cookies: [],
+          warning: "שגיאה בהתחברות ל-Gradescope. המטלות מ-Moodle ו-WeBWorK סונכרנו כרגיל."
+        };
+      }
+    };
+
+    if (wwLinks.length > 0 || hasDirectGradescope) {
       const sourcesLabel = [
         wwLinks.length > 0 ? `WeBWorK (${wwLinks.length})` : "",
-        gsLinks.length > 0 ? `Gradescope (${gsLinks.length})` : ""
+        hasDirectGradescope ? "Gradescope" : ""
       ].filter(Boolean).join(" ו-");
       setSyncBanner(true, `טוען מטלות וציונים מ-${sourcesLabel}...`);
 
-      const [wwTasks, gsTasks] = await Promise.all([
+      const [wwRes, gsRes] = await Promise.all([
         syncExternalTool("/api/webwork", wwLinks),
-        syncExternalTool("/api/gradescope", gsLinks)
+        syncDirectGradescope()
       ]);
+      if (wwRes.cookies.length > 0) {
+        cookies = mergeClientCookieJars(cookies, wwRes.cookies);
+      }
+      if (gsRes.authError) {
+        cookies = stripGradescopeCookiesFromList(cookies);
+      } else if (gsRes.cookies.length > 0) {
+        cookies = mergeClientCookieJars(cookies, gsRes.cookies);
+      }
+      if (gsRes.warning) {
+        gradescopeWarning = gsRes.warning;
+      }
       saveJson(STORAGE_KEYS.COOKIES, cookies);
-      state.assignments = [...moodleTasks, ...wwTasks, ...gsTasks];
+      state.assignments = [...moodleTasks, ...wwRes.tasks, ...gsRes.tasks];
     } else {
       state.assignments = [...moodleTasks];
     }
@@ -871,6 +982,9 @@ async function runSync() {
     updateHeaderStatus();
     applyCoursePrefsToSelection();
     renderDashboard();
+    if (gradescopeWarning) {
+      setErrorBanner(true, gradescopeWarning);
+    }
   } catch (err) {
     setErrorBanner(true, err?.message || "אירעה שגיאה בעת הסנכרון.");
   } finally {
@@ -909,6 +1023,10 @@ async function openAuthModal(opts = {}) {
   if (savedCreds?.password) {
     document.getElementById("techPasswordInput").value = savedCreds.password;
   }
+  const gsPassInput = document.getElementById("gradescopePasswordInput");
+  if (gsPassInput) {
+    gsPassInput.value = savedCreds?.gradescopePassword || state.gradescopePassword || "";
+  }
   setAuthLoading(false);
   const forceBtn = document.getElementById("forceAuthBtn");
   if (forceBtn) forceBtn.hidden = true;
@@ -928,7 +1046,8 @@ async function openAuthModal(opts = {}) {
       await executeAuthSubmission(
         savedCreds.email.trim(),
         savedCreds.password,
-        document.getElementById("rememberCredsCheckbox").checked
+        document.getElementById("rememberCredsCheckbox").checked,
+        { gradescopePassword: savedCreds.gradescopePassword || state.gradescopePassword || "" }
       );
     }
   }
@@ -1005,8 +1124,9 @@ async function handleAuthSubmit(ev) {
   ev.preventDefault();
   const email = document.getElementById("techEmailInput").value.trim();
   const password = document.getElementById("techPasswordInput").value;
+  const gradescopePassword = document.getElementById("gradescopePasswordInput")?.value || "";
   const remember = document.getElementById("rememberCredsCheckbox").checked;
-  await executeAuthSubmission(email, password, remember, { force: false });
+  await executeAuthSubmission(email, password, remember, { force: false, gradescopePassword });
 }
 
 async function handleForceAuthClick() {
@@ -1016,14 +1136,16 @@ async function handleForceAuthClick() {
   }
   const email = document.getElementById("techEmailInput").value.trim();
   const password = document.getElementById("techPasswordInput").value;
+  const gradescopePassword = document.getElementById("gradescopePasswordInput")?.value || "";
   const remember = document.getElementById("rememberCredsCheckbox").checked;
   if (!email || !password) return;
   localStorage.removeItem(STORAGE_KEYS.GUARD);
-  await executeAuthSubmission(email, password, remember, { force: true });
+  await executeAuthSubmission(email, password, remember, { force: true, gradescopePassword });
 }
 
 async function executeAuthSubmission(email, password, remember, opts = {}) {
   const force = Boolean(opts?.force);
+  const gradescopePassword = String(opts?.gradescopePassword ?? "");
   // 1. Anti-Lockout Pre-Checks (Circuit Breaker & 60s Cooldown)
   const guard = force ? {} : loadJson(STORAGE_KEYS.GUARD, {});
   const credHash = await sha256Hex(`${email.toLowerCase()}:${password}`);
@@ -1052,13 +1174,21 @@ async function executeAuthSubmission(email, password, remember, opts = {}) {
     return;
   }
 
+  const prevCreds = await decryptLocalCreds(loadJson(STORAGE_KEYS.CREDS, null));
+  const prevGsPassword = state.gradescopePassword || prevCreds?.gradescopePassword || "";
+  if (!gradescopePassword || gradescopePassword !== prevGsPassword) {
+    const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    saveJson(STORAGE_KEYS.COOKIES, stripGradescopeCookiesFromList(existingCookies));
+  }
+  state.gradescopePassword = gradescopePassword;
+
   saveJson(STORAGE_KEYS.GUARD, {
     ...guard,
     last_sso_attempt_ts: Date.now()
   });
 
   if (remember) {
-    saveJson(STORAGE_KEYS.CREDS, await encryptLocalCreds(email, password));
+    saveJson(STORAGE_KEYS.CREDS, await encryptLocalCreds(email, password, gradescopePassword));
   } else {
     localStorage.removeItem(STORAGE_KEYS.CREDS);
   }
@@ -1159,7 +1289,8 @@ async function executeAuthSubmission(email, password, remember, opts = {}) {
 
 async function finalizeSuccessfulAuth(newCookies) {
   if (Array.isArray(newCookies) && newCookies.length > 0) {
-    saveJson(STORAGE_KEYS.COOKIES, newCookies);
+    const existingCookies = loadJson(STORAGE_KEYS.COOKIES, []);
+    saveJson(STORAGE_KEYS.COOKIES, mergeClientCookieJars(existingCookies, newCookies));
   }
   localStorage.removeItem(STORAGE_KEYS.GUARD);
   closeAuthModal();
