@@ -983,9 +983,285 @@ export function parseGradescopeCoursePage(
       progress_text: progressText,
       raw_status: rawStatus || null,
       url: assignUrl,
-      launch_url: courseMeta.launch_url || baseCourseUrl
+      launch_url: courseMeta.launch_url === undefined ? baseCourseUrl : courseMeta.launch_url
     });
   }
 
   return results;
+}
+
+export function parseGradescopeLoginForm(html) {
+  const raw = String(html ?? "");
+  const formRe = /<form\b([^>]*)>([\s\S]*?)<\/form>/gi;
+  let m;
+  let chosenForm = null;
+  while ((m = formRe.exec(raw)) !== null) {
+    const attrs = m[1] || "";
+    const body = m[2] || "";
+    const action = matchHtmlAttr(attrs, "action") || "";
+    if (/\/login\b/i.test(action) || /session\[email\]/i.test(body)) {
+      chosenForm = { actionUrl: decodeHtmlEntities(action.trim()) || "/login", body };
+      break;
+    }
+  }
+
+  const fields = {};
+  let authenticityToken = "";
+  if (chosenForm) {
+    const inputRe = /<input\b([^>]+)>/gi;
+    let im;
+    while ((im = inputRe.exec(chosenForm.body)) !== null) {
+      const attrs = im[1];
+      const rawName = matchHtmlAttr(attrs, "name");
+      if (!rawName) continue;
+      const name = decodeHtmlEntities(rawName);
+      const type = (matchHtmlAttr(attrs, "type") || "").toLowerCase();
+      const rawVal = matchHtmlAttr(attrs, "value");
+      const val = rawVal !== null ? decodeHtmlEntities(rawVal) : "";
+      if (name === "authenticity_token" && val) {
+        authenticityToken = val;
+      }
+      if (type === "hidden" && !(name in fields)) {
+        fields[name] = val;
+      }
+    }
+  }
+
+  if (!authenticityToken) {
+    const metaMatch =
+      raw.match(/<meta\b[^>]*name=["']csrf-token["'][^>]*content=["']([^"']+)["']/i) ||
+      raw.match(/<meta\b[^>]*content=["']([^"']+)["'][^>]*name=["']csrf-token["']/i);
+    if (metaMatch) {
+      authenticityToken = decodeHtmlEntities(metaMatch[1]);
+    }
+  }
+
+  if (!authenticityToken) return null;
+  return {
+    actionUrl: chosenForm?.actionUrl || "/login",
+    authenticityToken,
+    fields
+  };
+}
+
+export function parseGradescopeAccountCourses(html, baseUrl = "https://www.gradescope.com/account") {
+  const raw = String(html ?? "");
+  if (!raw) return [];
+
+  // Identify courseList sections and associate any preceding role heading (Instructor vs Student)
+  const roleHeadingRe = /<h[1-6]\b[^>]*class=["'][^"']*courseList--roleHeading[^"']*["'][^>]*>([\s\S]*?)<\/h[1-6]>/gi;
+  const roleHeadings = [];
+  let rh;
+  while ((rh = roleHeadingRe.exec(raw)) !== null) {
+    roleHeadings.push({
+      index: rh.index,
+      text: stripHtmlTags(rh[1]).toLowerCase()
+    });
+  }
+
+  const listOpenRe = /<div\b([^>]*)>/gi;
+  const divTagRe = /<\/?div\b[^>]*>/gi;
+  const courseListBlocks = [];
+  let lo;
+  while ((lo = listOpenRe.exec(raw)) !== null) {
+    const attrs = lo[1] || "";
+    const cls = matchHtmlAttr(attrs, "class") || "";
+    if (!/(?:^|\s)courseList(?:\s|$)/i.test(cls)) continue;
+    const startIdx = lo.index + lo[0].length;
+    divTagRe.lastIndex = startIdx;
+    let depth = 1;
+    let dm;
+    let endIdx = raw.length;
+    let closeEndIdx = raw.length;
+    while ((dm = divTagRe.exec(raw)) !== null) {
+      if (dm[0].startsWith("</")) {
+        depth--;
+        if (depth === 0) {
+          endIdx = dm.index;
+          closeEndIdx = dm.index + dm[0].length;
+          break;
+        }
+      } else if (!dm[0].endsWith("/>")) {
+        depth++;
+      }
+    }
+    let role = "";
+    for (const h of roleHeadings) {
+      if (h.index < lo.index) {
+        role = h.text;
+      } else {
+        break;
+      }
+    }
+    courseListBlocks.push({
+      role,
+      innerHtml: raw.slice(startIdx, endIdx)
+    });
+    listOpenRe.lastIndex = closeEndIdx;
+  }
+
+  let sectionsToScan = [];
+  if (courseListBlocks.length > 0) {
+    const hasRoleHeadings = roleHeadings.length > 0;
+    if (hasRoleHeadings) {
+      const studentBlocks = courseListBlocks.filter((b) => b.role.includes("student"));
+      sectionsToScan = studentBlocks.length > 0
+        ? studentBlocks.map((b) => b.innerHtml)
+        : courseListBlocks.filter((b) => !b.role.includes("instructor")).map((b) => b.innerHtml);
+    } else {
+      sectionsToScan = courseListBlocks.map((b) => b.innerHtml);
+    }
+  } else {
+    sectionsToScan = [raw];
+  }
+
+  const courses = [];
+  const seenIds = new Set();
+
+  for (const sectionHtml of sectionsToScan) {
+    const termRe = /<(?:div|h[1-6])\b[^>]*class=["'][^"']*courseList--term[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|h[1-6])>/gi;
+    const terms = [];
+    let tm;
+    while ((tm = termRe.exec(sectionHtml)) !== null) {
+      terms.push({ index: tm.index, name: stripHtmlTags(tm[1]) });
+    }
+
+    const boxRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+    let bm;
+    while ((bm = boxRe.exec(sectionHtml)) !== null) {
+      const attrs = bm[1] || "";
+      const cls = matchHtmlAttr(attrs, "class") || "";
+      if (!/\bcourseBox\b/i.test(cls)) continue;
+      const rawHref = matchHtmlAttr(attrs, "href");
+      if (!rawHref) continue;
+      const href = decodeHtmlEntities(rawHref.trim());
+      const idMatch = href.match(/\/courses\/(\d+)/i);
+      if (!idMatch) continue;
+      const gsCourseId = idMatch[1];
+      if (seenIds.has(gsCourseId)) continue;
+      seenIds.add(gsCourseId);
+
+      const inner = bm[2] || "";
+      const shortMatch = inner.match(/<([a-z0-9]+)\b[^>]*class=["'][^"']*courseBox--shortname[^"']*["'][^>]*>([\s\S]*?)<\/\1>/i);
+      const nameMatch = inner.match(/<([a-z0-9]+)\b[^>]*class=["'][^"']*courseBox--name[^"']*["'][^>]*>([\s\S]*?)<\/\1>/i);
+      const shortname = shortMatch ? stripHtmlTags(shortMatch[2]) : "";
+      const name = nameMatch ? stripHtmlTags(nameMatch[2]) : stripHtmlTags(inner);
+
+      let term = "";
+      let termIndex = 0;
+      for (let i = 0; i < terms.length; i++) {
+        if (terms[i].index < bm.index) {
+          term = terms[i].name;
+          termIndex = i;
+        } else {
+          break;
+        }
+      }
+
+      courses.push({
+        gs_course_id: gsCourseId,
+        shortname,
+        name,
+        term,
+        term_index: termIndex,
+        url: resolveRelativeUrl(baseUrl, `/courses/${gsCourseId}`)
+      });
+    }
+  }
+
+  return courses;
+}
+
+function extractTechnionCourseNumbers(text) {
+  const raw = String(text ?? "");
+  const nums = new Set();
+
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{8})(?=[^0-9]|$)/g)) {
+    nums.add(m[1]);
+  }
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{4})[-.](\d{4})(?=[^0-9]|$)/g)) {
+    nums.add(`${m[1]}${m[2]}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{7})(?=[^0-9]|$)/g)) {
+    nums.add(`0${m[1]}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{6})(?=[^0-9]|$)/g)) {
+    const s = m[1];
+    nums.add(`0${s.slice(0, 3)}0${s.slice(3)}`);
+  }
+  for (const m of raw.matchAll(/(?:^|[^0-9])(\d{3})[-.](\d{3})(?=[^0-9]|$)/g)) {
+    nums.add(`0${m[1]}0${m[2]}`);
+  }
+  return nums;
+}
+
+function normalizeCourseTitleTokens(str) {
+  const cleaned = decodeHtmlEntities(String(str ?? ""))
+    .toLowerCase()
+    .replace(/\b20\d{2}\b/g, " ")
+    .replace(/\b(?:winter|spring|summer|fall|autumn|semester|term|course|technion)\b/g, " ")
+    .replace(/(?:חורף|אביב|קיץ|סמסטר|תשפ["״']?[א-ת]?)/g, " ")
+    .replace(/[^a-z0-9א-ת]+/g, " ")
+    .trim();
+  const stopWords = new Set(["to", "in", "of", "the", "and", "for", "a", "an", "של", "על", "ב", "ל", "מ"]);
+  const tokens = cleaned.split(/\s+/).filter((t) => t.length >= 2 && !stopWords.has(t));
+  return { cleaned, tokens };
+}
+
+export function matchGradescopeCourseToMoodle(gsCourse, moodleCourses = []) {
+  if (!gsCourse || !Array.isArray(moodleCourses) || moodleCourses.length === 0) {
+    return null;
+  }
+
+  const gsBlob = `${gsCourse.shortname || ""} ${gsCourse.name || ""}`;
+  const gsNumbers = extractTechnionCourseNumbers(gsBlob);
+
+  // Pass 1: Match by normalized 8-digit Technion course number
+  if (gsNumbers.size > 0) {
+    for (const mc of moodleCourses) {
+      if (!mc) continue;
+      const mcNumbers = extractTechnionCourseNumbers(
+        `${mc.course_key || ""} ${mc.fullname || ""} ${mc.shortname || ""}`
+      );
+      for (const n of gsNumbers) {
+        if (mcNumbers.has(n)) {
+          return mc;
+        }
+      }
+    }
+  }
+
+  // Pass 2: Fallback normalized title similarity (only if strong overlap)
+  const gsNorm = normalizeCourseTitleTokens(gsBlob);
+  if (!gsNorm.cleaned || gsNorm.tokens.length === 0) return null;
+
+  let bestCourse = null;
+  let bestScore = 0;
+  for (const mc of moodleCourses) {
+    if (!mc) continue;
+    const mcNorm = normalizeCourseTitleTokens(`${mc.fullname || ""} ${mc.shortname || ""}`);
+    if (!mcNorm.cleaned || mcNorm.tokens.length === 0) continue;
+
+    if (
+      gsNorm.cleaned.length >= 5 &&
+      mcNorm.cleaned.length >= 5 &&
+      (mcNorm.cleaned.includes(gsNorm.cleaned) || gsNorm.cleaned.includes(mcNorm.cleaned))
+    ) {
+      return mc;
+    }
+
+    const mcSet = new Set(mcNorm.tokens);
+    let overlap = 0;
+    for (const tok of gsNorm.tokens) {
+      if (mcSet.has(tok)) overlap++;
+    }
+    const minLen = Math.min(gsNorm.tokens.length, mcNorm.tokens.length);
+    const ratio = minLen > 0 ? overlap / minLen : 0;
+    if (overlap >= 2 && ratio >= 0.6 && ratio > bestScore) {
+      bestScore = ratio;
+      bestCourse = mc;
+    }
+  }
+
+  return bestCourse;
 }

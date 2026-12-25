@@ -676,6 +676,15 @@ describe("url-safety SSRF protection", () => {
       });
       assert.equal(gRes.statusCode, 400);
 
+      const gMissingRes = await rawHttpRequest(port, {
+        method: "POST",
+        path: "/api/gradescope",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies: [] })
+      });
+      assert.equal(gMissingRes.statusCode, 400);
+      assert.equal(JSON.parse(gMissingRes.body).error, "MISSING_CREDENTIALS_OR_LINK");
+
       const aRes = await rawHttpRequest(port, {
         method: "POST",
         path: "/api/auth",

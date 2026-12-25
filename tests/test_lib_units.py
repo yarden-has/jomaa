@@ -1219,6 +1219,296 @@ def test_webwork_missing_and_advance_tasks():
     assert "88999" in res["moodleUnnamedRes"]["webworkLinks"][0]["launch_url"]
 
 
+def test_direct_gradescope_login_matching_and_sync():
+    res = run_js_module_test(
+        [
+            ROOT / "api" / "_lib" / "dates.js",
+            ROOT / "api" / "_lib" / "url-safety.js",
+            ROOT / "api" / "_lib" / "cookies.js",
+            ROOT / "api" / "_lib" / "task-filters.js",
+            ROOT / "api" / "_lib" / "html-parsers.js",
+            ROOT / "api" / "gradescope.js",
+        ],
+        """
+        const nowTs = 1794000000;
+
+        const loginHtml = `
+          <html><body>
+            <form action="/login" accept-charset="UTF-8" method="post">
+              <input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />
+              <input type="hidden" name="authenticity_token" value="csrf_tok_123+abc==" autocomplete="off" />
+              <input type="email" name="session[email]" id="session_email" />
+              <input type="password" name="session[password]" id="session_password" />
+              <input name="session[remember_me]" type="hidden" value="0" />
+              <input type="checkbox" value="1" name="session[remember_me]" />
+              <input type="submit" name="commit" value="Log In" />
+            </form>
+          </body></html>
+        `;
+        const loginForm = parseGradescopeLoginForm(loginHtml);
+
+        const accountHtml = `
+          <html><body>
+            <h1 class="pageHeading">Your Courses</h1>
+            <h2 class="courseList--roleHeading">Instructor Courses</h2>
+            <div class="courseList">
+              <div class="courseList--term">Fall 2026</div>
+              <div class="courseList--coursesForTerm">
+                <a class="courseBox" href="/courses/999000">
+                  <h3 class="courseBox--shortname">02340114</h3>
+                  <div class="courseBox--name">TA Course Should Be Ignored</div>
+                </a>
+              </div>
+            </div>
+            <h2 class="courseList--roleHeading">Student Courses</h2>
+            <div class="courseList">
+              <div class="courseList--term">Winter 2026</div>
+              <div class="courseList--coursesForTerm">
+                <a class="courseBox" href="/courses/777111">
+                  <h3 class="courseBox--shortname">234114</h3>
+                  <div class="courseBox--name">Intro to CS</div>
+                </a>
+                <a class="courseBox" href="/courses/777222">
+                  <h3 class="courseBox--shortname">01040064</h3>
+                  <div class="courseBox--name">Algebra 1m1</div>
+                </a>
+                <a class="courseBox" href="/courses/777333">
+                  <h3 class="courseBox--shortname">CS-ALGO</h3>
+                  <div class="courseBox--name">Data Structures 234218</div>
+                </a>
+                <a class="courseBox" href="/courses/777444">
+                  <h3 class="courseBox--shortname">OLD-999</h3>
+                  <div class="courseBox--name">Unrelated Elective</div>
+                </a>
+              </div>
+              <div class="courseList--term">Spring 2025</div>
+              <div class="courseList--coursesForTerm">
+                <a class="courseBox" href="/courses/555111">
+                  <h3 class="courseBox--shortname">02340114</h3>
+                  <div class="courseBox--name">Intro to CS (Old Semester)</div>
+                </a>
+              </div>
+            </div>
+          </body></html>
+        `;
+        const parsedCourses = parseGradescopeAccountCourses(accountHtml, "https://www.gradescope.com/account");
+
+        const moodleCourses = [
+            { id: 757, course_key: "02340114", fullname: "מבוא למדעי המחשב מ'/ח' - 02340114" },
+            { id: 615, course_key: "01040064", fullname: "אלגברה 1מ1 - חורף - 01040064" },
+            { id: 801, course_key: "02340218", fullname: "מבני נתונים - 02340218" }
+        ];
+
+        const m6 = matchGradescopeCourseToMoodle(parsedCourses[0], moodleCourses);
+        const m8 = matchGradescopeCourseToMoodle(parsedCourses[1], moodleCourses);
+        const mNameNum = matchGradescopeCourseToMoodle(parsedCourses[2], moodleCourses);
+        const mUnmatched = matchGradescopeCourseToMoodle(parsedCourses[3], moodleCourses);
+        const mPrefixed6 = matchGradescopeCourseToMoodle({ shortname: "CS234114", name: "Intro" }, moodleCourses);
+
+        const coursePage777111 = `
+          <table id="assignments-student-table">
+            <tbody>
+              <tr role="row">
+                <th class="table--primaryLink"><a href="/courses/777111/assignments/1001">HW1</a></th>
+                <td>No Submission</td>
+                <td><time class="submissionTimeChart--dueDate" datetime="2026-11-18T23:59:00+02:00"></time></td>
+              </tr>
+              <tr role="row">
+                <th class="table--primaryLink"><a href="/courses/777111/assignments/1002">Sandbox</a></th>
+                <td>No Submission</td>
+                <td><time class="submissionTimeChart--dueDate" datetime="2026-11-25T23:59:00+02:00"></time></td>
+              </tr>
+            </tbody>
+          </table>
+        `;
+        const coursePage777222 = `
+          <table id="assignments-student-table">
+            <tbody>
+              <tr role="row">
+                <th class="table--primaryLink"><a href="/courses/777222/assignments/2001">Sheet 1</a></th>
+                <td>9.5 / 10.0</td>
+                <td><time class="submissionTimeChart--dueDate" datetime="2026-11-12T23:59:00+02:00"></time></td>
+              </tr>
+            </tbody>
+          </table>
+        `;
+        const coursePage777333 = `<table id="assignments-student-table"><tbody></tbody></table>`;
+
+        // 1. Fresh login flow (no existing GS cookies)
+        const freshCalls = [];
+        let capturedPostBody = "";
+        let capturedPostHeaders = null;
+        const mockFetchFresh = async (url, opts = {}) => {
+            const u = String(url);
+            freshCalls.push(`${opts.method || "GET"} ${u}`);
+            if (u === "https://www.gradescope.com/login" && (opts.method || "GET") === "GET") {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: {
+                        get: () => null,
+                        getSetCookie: () => ["_gradescope_session=prelogin_sess; Path=/; HttpOnly"]
+                    },
+                    text: async () => loginHtml
+                };
+            }
+            if (u === "https://www.gradescope.com/login" && opts.method === "POST") {
+                capturedPostBody = String(opts.body || "");
+                capturedPostHeaders = opts.headers || {};
+                return {
+                    status: 302,
+                    url: u,
+                    headers: {
+                        get: (k) => String(k).toLowerCase() === "location" ? "/account" : null,
+                        getSetCookie: () => [
+                            "_gradescope_session=authed_sess_1; Path=/; HttpOnly",
+                            "signed_token=signed_tok_1; Path=/; HttpOnly"
+                        ]
+                    },
+                    text: async () => ""
+                };
+            }
+            if (u === "https://www.gradescope.com/account") {
+                const hdr = (opts.headers && (opts.headers.Cookie || opts.headers.cookie)) || "";
+                if (!hdr.includes("_gradescope_session=authed_sess_1")) {
+                    throw new Error("Missing authed session on /account: " + hdr);
+                }
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => accountHtml };
+            }
+            if (u === "https://www.gradescope.com/courses/777111") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777111 };
+            }
+            if (u === "https://www.gradescope.com/courses/777222") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777222 };
+            }
+            if (u === "https://www.gradescope.com/courses/777333") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777333 };
+            }
+            throw new Error("Unexpected URL fetched: " + u);
+        };
+
+        const freshRes = await executeDirectGradescopeSync({
+            cookies: [],
+            email: "student@campus.technion.ac.il",
+            password: "gs-secret-password",
+            courses: moodleCourses,
+            fetchImpl: mockFetchFresh,
+            nowTs
+        });
+
+        // 2. Cookie reuse fast path (skips /login completely)
+        const reuseCalls = [];
+        const mockFetchReuse = async (url, opts = {}) => {
+            const u = String(url);
+            reuseCalls.push(`${opts.method || "GET"} ${u}`);
+            if (u === "https://www.gradescope.com/account") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => accountHtml };
+            }
+            if (u === "https://www.gradescope.com/courses/777111") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777111 };
+            }
+            if (u === "https://www.gradescope.com/courses/777222") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777222 };
+            }
+            if (u === "https://www.gradescope.com/courses/777333") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => [] }, text: async () => coursePage777333 };
+            }
+            throw new Error("Unexpected URL on reuse: " + u);
+        };
+        const reuseRes = await executeDirectGradescopeSync({
+            cookies: freshRes.cookies,
+            email: "student@campus.technion.ac.il",
+            password: "gs-secret-password",
+            courses: moodleCourses,
+            fetchImpl: mockFetchReuse,
+            nowTs
+        });
+
+        // 3. Invalid password handling
+        const mockFetchBadPass = async (url, opts = {}) => {
+            const u = String(url);
+            if (u === "https://www.gradescope.com/login" && (opts.method || "GET") === "GET") {
+                return { status: 200, url: u, headers: { get: () => null, getSetCookie: () => ["_gradescope_session=pre2; Path=/"] }, text: async () => loginHtml };
+            }
+            if (u === "https://www.gradescope.com/login" && opts.method === "POST") {
+                return {
+                    status: 200,
+                    url: u,
+                    headers: { get: () => null, getSetCookie: () => [] },
+                    text: async () => `<div class="alert alert-error">Invalid email/password combination.</div>` + loginHtml
+                };
+            }
+            throw new Error("Unexpected URL on bad pass: " + u);
+        };
+        const badPassRes = await executeDirectGradescopeSync({
+            cookies: [],
+            email: "student@campus.technion.ac.il",
+            password: "wrong-password",
+            courses: moodleCourses,
+            fetchImpl: mockFetchBadPass,
+            nowTs
+        });
+
+        return {
+            loginForm,
+            parsedCourses,
+            m6,
+            m8,
+            mNameNum,
+            mUnmatched,
+            mPrefixed6,
+            freshCalls,
+            capturedPostBody,
+            capturedPostHeaders,
+            freshRes,
+            reuseCalls,
+            reuseRes,
+            badPassRes
+        };
+        """,
+    )
+
+    assert res["loginForm"]["authenticityToken"] == "csrf_tok_123+abc=="
+    assert len(res["parsedCourses"]) == 5  # Only Student Courses (Instructor course 999000 excluded!)
+    assert all(c["gs_course_id"] != "999000" for c in res["parsedCourses"])
+    assert res["parsedCourses"][0]["gs_course_id"] == "777111"
+    assert res["parsedCourses"][0]["term"] == "Winter 2026"
+    assert res["parsedCourses"][4]["gs_course_id"] == "555111"
+    assert res["parsedCourses"][4]["term"] == "Spring 2025"
+
+    assert res["m6"]["course_key"] == "02340114"
+    assert res["m8"]["course_key"] == "01040064"
+    assert res["mNameNum"]["course_key"] == "02340218"
+    assert res["mUnmatched"] is None
+    assert res["mPrefixed6"]["course_key"] == "02340114"
+
+    assert "POST https://www.gradescope.com/login" in res["freshCalls"]
+    assert "authenticity_token=csrf_tok_123%2Babc%3D%3D" in res["capturedPostBody"]
+    assert "session%5Bemail%5D=student%40campus.technion.ac.il" in res["capturedPostBody"]
+    assert "session%5Bpassword%5D=gs-secret-password" in res["capturedPostBody"]
+    assert "session%5Bremember_me%5D=1" in res["capturedPostBody"]
+    assert res["capturedPostHeaders"].get("Origin") == "https://www.gradescope.com"
+    assert "https://www.gradescope.com/courses/555111" not in " ".join(res["freshCalls"])  # Old duplicate term skipped
+    assert "https://www.gradescope.com/courses/777444" not in " ".join(res["freshCalls"])  # Unmatched course skipped
+
+    assert len(res["freshRes"]["assignments"]) == 2  # HW1 + Sheet 1 (Sandbox excluded)
+    by_title = {a["title"]: a for a in res["freshRes"]["assignments"]}
+    assert by_title["HW1"]["course_key"] == "02340114"
+    assert by_title["HW1"]["course_name"] == "מבוא למדעי המחשב מ'/ח' - 02340114"
+    assert by_title["HW1"]["url"] == "https://www.gradescope.com/courses/777111/assignments/1001"
+    assert by_title["HW1"]["launch_url"] is None
+    assert by_title["Sheet 1"]["course_key"] == "01040064"
+    assert by_title["Sheet 1"]["completed"] is True
+    assert by_title["Sheet 1"]["launch_url"] is None
+    assert any(c["name"] == "signed_token" for c in res["freshRes"]["cookies"])
+
+    assert all("/login" not in c for c in res["reuseCalls"])
+    assert len(res["reuseRes"]["assignments"]) == 2
+
+    assert res["badPassRes"]["authError"] is True
+    assert res["badPassRes"]["assignments"] == []
+
+
 if __name__ == "__main__":
     test_dates_and_cookies()
     print("PASS: test_dates_and_cookies")
@@ -1234,3 +1524,5 @@ if __name__ == "__main__":
     print("PASS: test_moodle_quiz_locked_and_graded_status")
     test_webwork_missing_and_advance_tasks()
     print("PASS: test_webwork_missing_and_advance_tasks")
+    test_direct_gradescope_login_matching_and_sync()
+    print("PASS: test_direct_gradescope_login_matching_and_sync")

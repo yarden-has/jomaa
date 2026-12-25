@@ -111,7 +111,7 @@ def test_frontend_desktop_and_mobile():
                 "progress_text": "פתוח להגשה",
                 "raw_status": "No Submission",
                 "url": "https://www.gradescope.com/courses/777111/assignments/1001",
-                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+                "launch_url": None,
             },
             {
                 "id": "gradescope:777111:1003",
@@ -133,10 +133,13 @@ def test_frontend_desktop_and_mobile():
                 "progress_text": "פתוח להגשה",
                 "raw_status": "No Submission",
                 "url": "https://www.gradescope.com/courses/777111/assignments/1003",
-                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+                "launch_url": None,
             },
         ],
-        "cookies": mock_moodle_payload["cookies"],
+        "cookies": [
+            *mock_moodle_payload["cookies"],
+            {"name": "_gradescope_session", "value": "gs_sess_ok", "domain": "www.gradescope.com", "path": "/"},
+        ],
     }
 
     mock_ww_payload = {
@@ -286,9 +289,14 @@ def test_frontend_desktop_and_mobile():
         page.route("**/*", handle_route)
         page.goto("http://localhost:3000/index.html", wait_until="domcontentloaded")
 
-        # Click "סנכרן עכשיו" and verify Moodle + WeBWorK + Gradescope sync populates 2 expanded course cards
-        # (with GS-HW1 visible under Algebra and Sandbox hidden)
-        page.locator("#syncNowBtn").click()
+        # Configure optional Gradescope password via Auth Modal before syncing
+        page.locator("#openAuthModalBtn").click()
+        assert page.locator("#gradescopePasswordInput").get_attribute("required") is None
+        assert page.locator("#gradescopePasswordInput").get_attribute("dir") == "ltr"
+        page.locator("#techEmailInput").fill("student@campus.technion.ac.il")
+        page.locator("#techPasswordInput").fill("moodlepass")
+        page.locator("#gradescopePasswordInput").fill("gspass123")
+        page.locator("#submitAuthBtn").click()
         page.wait_for_selector(".course-card", timeout=5000)
 
         course_cards = page.locator(".course-card")
@@ -641,6 +649,200 @@ def test_frontend_desktop_and_mobile():
         browser.close()
 
 
+def test_direct_gradescope_auth_modal_and_sync():
+    mock_moodle_payload = {
+        "courses": [
+            {"id": 615, "course_key": "01040064", "fullname": "אלגברה 1מ1 - חורף - 01040064"},
+        ],
+        "assignments": [
+            {
+                "id": "moodle:29806",
+                "source": "Moodle",
+                "course_key": "01040064",
+                "moodle_course_id": 615,
+                "webwork_course_id": None,
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "title": "גיליון 1",
+                "module": "assign",
+                "open_state": "open",
+                "start_timestamp": 1793772000,
+                "start_iso": "2026-11-04T08:00:00+02:00",
+                "due_timestamp": 1795211940,
+                "due_iso": "2026-11-20T23:59:00+02:00",
+                "completed": False,
+                "overdue": False,
+                "progress_text": "פתוח להגשה",
+                "raw_status": "Open",
+                "url": "https://moodle26.technion.ac.il/mod/assign/view.php?id=29806",
+            }
+        ],
+        "webworkLinks": [],
+        "gradescopeLinks": [
+            {
+                "course_id": 615,
+                "course_key": "01040064",
+                "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                "url": "https://moodle26.technion.ac.il/mod/lti/view.php?id=88123",
+                "launch_url": "https://moodle26.technion.ac.il/mod/lti/launch.php?id=88123",
+                "type": "lti",
+            }
+        ],
+        "cookies": [{"name": "MoodleSession", "value": "valid123", "domain": "moodle26.technion.ac.il", "path": "/"}],
+    }
+
+    gs_requests = []
+    gs_mode = {"fail": False}
+
+    with sync_playwright() as p:
+        browser = launch_test_chromium(p)
+        page = browser.new_page(viewport={"width": 1360, "height": 900}, timezone_id="Asia/Jerusalem")
+
+        def handle_route(route: Route):
+            url = route.request.url
+            if url.endswith("/index.html"):
+                route.fulfill(status=200, content_type="text/html; charset=utf-8", body=INDEX_HTML.read_text(encoding="utf-8"))
+            elif url.endswith("/styles.css"):
+                route.fulfill(status=200, content_type="text/css; charset=utf-8", body=(ROOT / "public" / "styles.css").read_text(encoding="utf-8"))
+            elif url.endswith("/app.js"):
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body=(ROOT / "public" / "app.js").read_text(encoding="utf-8"))
+            elif "/api/moodle" in url:
+                route.fulfill(status=200, content_type="application/json", body=json.dumps(mock_moodle_payload))
+            elif "/api/gradescope" in url:
+                body = json.loads(route.request.post_data or "{}")
+                gs_requests.append(body)
+                if gs_mode["fail"]:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "assignments": [],
+                            "cookies": body.get("cookies", []),
+                            "authError": True,
+                            "warning": "שגיאה בהתחברות ל-Gradescope. בדוק את סיסמת ה-Gradescope בחלונית ההתחברות."
+                        }),
+                    )
+                else:
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "assignments": [
+                                {
+                                    "id": "gs:777111:1001",
+                                    "source": "Gradescope",
+                                    "course_key": "01040064",
+                                    "moodle_course_id": 615,
+                                    "webwork_course_id": None,
+                                    "gradescope_course_id": "777111",
+                                    "course_name": "אלגברה 1מ1 - חורף - 01040064",
+                                    "title": "Direct GS Task",
+                                    "module": "gradescope",
+                                    "open_state": "open",
+                                    "start_timestamp": None,
+                                    "start_iso": None,
+                                    "due_timestamp": 1795300000,
+                                    "due_iso": "2026-11-21T23:59:00+02:00",
+                                    "completed": False,
+                                    "overdue": False,
+                                    "progress_text": "טרם הוגש",
+                                    "raw_status": "No Submission",
+                                    "url": "https://www.gradescope.com/courses/777111/assignments/1001",
+                                    "launch_url": None,
+                                }
+                            ],
+                            "cookies": [
+                                *body.get("cookies", []),
+                                {"name": "_gradescope_session", "value": "gs_direct_cookie", "domain": "www.gradescope.com", "path": "/"},
+                            ],
+                        }),
+                    )
+            elif "/api/auth" in url:
+                sse_body = 'data: {"type":"SUCCESS","cookies":[{"name":"MoodleSession","value":"valid123","domain":"moodle26.technion.ac.il","path":"/"}]}\n\n'
+                route.fulfill(status=200, content_type="text/event-stream", body=sse_body)
+            else:
+                route.continue_()
+
+        page.route("**/*", handle_route)
+        page.goto("http://localhost:3000/index.html", wait_until="domcontentloaded")
+
+        # 1. Without a Gradescope password, syncing MUST NOT call /api/gradescope (even though Moodle returned gradescopeLinks)
+        page.locator("#syncNowBtn").click()
+        page.wait_for_selector(".course-card", timeout=5000)
+        assert len(gs_requests) == 0
+        assert "גיליון 1" in page.locator(".course-card").first.inner_text()
+        assert "Direct GS Task" not in page.locator("#coursesContainer").inner_text()
+
+        # 2. Open Auth Modal, enter Gradescope password, verify optional & LTR, submit
+        page.locator("#openAuthModalBtn").click()
+        gs_input = page.locator("#gradescopePasswordInput")
+        assert gs_input.is_visible() is True
+        assert gs_input.get_attribute("required") is None
+        assert gs_input.evaluate("el => getComputedStyle(el).direction") == "ltr"
+        page.locator("#techEmailInput").fill("student@campus.technion.ac.il")
+        page.locator("#techPasswordInput").fill("moodlepass")
+        gs_input.fill("gs-pass-99")
+        page.locator("#submitAuthBtn").click()
+
+        page.wait_for_function("() => document.body.innerText.includes('Direct GS Task')", timeout=5000)
+        assert len(gs_requests) == 1
+        assert gs_requests[0]["email"] == "student@campus.technion.ac.il"
+        assert gs_requests[0]["password"] == "gs-pass-99"
+        assert "link" not in gs_requests[0]
+        assert gs_requests[0]["courses"][0]["course_key"] == "01040064"
+
+        # Verify task appears under matching course card with direct link and NO LTI helper link
+        assert page.locator(".course-card").count() == 1
+        assert page.locator(".course-card").first.get_attribute("data-course-key") == "01040064"
+        assert page.locator(".lti-helper-link").count() == 0
+        gs_link_href = page.locator('a.task-link', has_text="Direct GS Task").first.get_attribute("href")
+        assert gs_link_href == "https://www.gradescope.com/courses/777111/assignments/1001"
+
+        # 3. Reload page and confirm Gradescope password persisted encrypted & prefills modal
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#openAuthModalBtn").click()
+        assert page.locator("#gradescopePasswordInput").input_value() == "gs-pass-99"
+        page.locator("#closeAuthModalBtn").click()
+
+        # 4. Wrong Gradescope password shows non-blocking error banner while Moodle tasks still render
+        gs_mode["fail"] = True
+        page.locator("#syncNowBtn").click()
+        page.wait_for_function("() => document.getElementById('errorBanner').getAttribute('data-visible') === 'true'", timeout=5000)
+        assert "Gradescope" in page.locator("#errorBanner").inner_text()
+        assert "גיליון 1" in page.locator("#coursesContainer").inner_text()
+
+        # 5. Clearing Gradescope password removes gradescope.com cookies and stops calling /api/gradescope
+        gs_mode["fail"] = False
+        before_clear_reqs = len(gs_requests)
+        page.evaluate("() => localStorage.removeItem('technion_login_guard_v1')")
+        page.locator("#openAuthModalBtn").click()
+        page.locator("#gradescopePasswordInput").fill("")
+        page.locator("#submitAuthBtn").click()
+        page.wait_for_function("() => document.getElementById('authModal').getAttribute('data-open') === 'false'", timeout=5000)
+        page.wait_for_timeout(300)
+        assert len(gs_requests) == before_clear_reqs
+        stored_cookies = page.evaluate("() => JSON.parse(localStorage.getItem('technion_session_cookies_v1') || '[]')")
+        assert not any("gradescope.com" in str(c.get("domain", "")).lower() for c in stored_cookies)
+
+        # 6. Verify legacy v1 stored credentials (without v:2 / gradescopePassword) still decrypt cleanly
+        page.evaluate("""() => {
+            localStorage.setItem("technion_local_creds_v1", JSON.stringify({
+                email: "legacy@campus.technion.ac.il",
+                enc: btoa(encodeURIComponent("legacy-moodle-pass")),
+                fallback: true
+            }));
+        }""")
+        page.reload(wait_until="domcontentloaded")
+        page.locator("#openAuthModalBtn").click()
+        assert page.locator("#techEmailInput").input_value() == "legacy@campus.technion.ac.il"
+        assert page.locator("#techPasswordInput").input_value() == "legacy-moodle-pass"
+        assert page.locator("#gradescopePasswordInput").input_value() == ""
+        page.locator("#closeAuthModalBtn").click()
+
+        browser.close()
+
+
 if __name__ == "__main__":
     test_frontend_desktop_and_mobile()
     print("PASS: test_frontend_desktop_and_mobile")
+    test_direct_gradescope_auth_modal_and_sync()
+    print("PASS: test_direct_gradescope_auth_modal_and_sync")
