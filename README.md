@@ -3,7 +3,7 @@
 A unified homework and deadline tracker for **Technion Moodle** (`https://moodle26.technion.ac.il`), **Technion WeBWorK** (`https://webwork.technion.ac.il/webwork2`), and **Gradescope**.
 
 This repository consists of two main components:
-1. **Self-Hosted Web Application (`server.js` + `public/` + `api/`)** — A responsive, zero-database Hebrew RTL web dashboard deployed via Docker/Coolify for Desktop, Tablet, and Smartphone.
+1. **Self-Hosted Web Application (`server.js` + `public/` + `api/`)** — Live at **`https://jomaa.dev`**: a responsive, zero-database Hebrew RTL web dashboard deployed via Docker/Coolify behind Cloudflare Tunnel for Desktop, Tablet, and Smartphone.
 2. **[AI Agent Skill & CLI Scraper (`.agents/skills/technion-assignments/`)](.agents/skills/technion-assignments/SKILL.md)** — A Python + Playwright skill and command-line utility that enables AI coding agents (or local terminal users) to fetch and inspect upcoming assignments.
 
 > For the in-depth technical protocol, authentication state machine, LTI handoff details, and HTML/AJAX parsing rules, see **[`docs/scraping-specification.md`](docs/scraping-specification.md)**.
@@ -14,7 +14,7 @@ This repository consists of two main components:
 
 ### A. Self-Hosted Web Application (`server.js` + `public/` + `api/`)
 
-A stateless Node.js web application served by a lightweight `node:http` server (`server.js`) with a shared warm Playwright Chromium pool (`api/_lib/browser-pool.js`) and **zero server-side database or credential storage**:
+A stateless Node.js web application served at **`https://jomaa.dev`** by a lightweight `node:http` server (`server.js`) with a shared warm Playwright Chromium pool (`api/_lib/browser-pool.js`) and **zero server-side database or credential storage**:
 
 - **Course-Grouped Hebrew RTL Dashboard**:
   - Automatically unifies Moodle assignments/quizzes, WeBWorK problem sets, and Gradescope assignments under the same Technion course card (matched by 8-digit Technion course code, e.g., `01040012`).
@@ -52,13 +52,14 @@ A self-contained agent skill that allows AI assistants (such as Claude Code, Ant
 │   ├── auth.js                    # Queued Playwright OIDC + 2FA SSE stream (uses shared browser pool)
 │   ├── moodle.js                  # Pure-HTTP Moodle AJAX + course page scraper
 │   ├── webwork.js                 # Pure-HTTP Moodle LTI -> WeBWorK sets & grades scraper
-│   ├── gradescope.js              # Pure-HTTP Moodle LTI 1.3 -> Gradescope scraper
+│   ├── gradescope.js              # Pure-HTTP Moodle LTI 1.3 or direct login -> Gradescope scraper
 │   └── _lib/                      # Shared browser pool, parsers & rules
 │       ├── browser-pool.js        # Warm persistent Chromium pool with concurrency cap & FIFO queue
 │       ├── cookies.js             # Stateless CookieJar manager
 │       ├── dates.js               # Hebrew & Israeli (Asia/Jerusalem) date parsers
 │       ├── html-parsers.js        # Moodle, LTI form, WeBWorK, and Gradescope HTML parsers
-│       └── task-filters.js        # Rule-based task exclusion engine (Zoom, Miluim, etc.)
+│       ├── task-filters.js        # Rule-based task exclusion engine (Zoom, Miluim, etc.)
+│       └── url-safety.js          # HTTPS domain allowlist & SSRF protection
 ├── .agents/skills/technion-assignments/
 │   ├── SKILL.md                   # AI Agent skill instructions
 │   └── scripts/
@@ -115,6 +116,7 @@ Key optional environment variables:
 [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml) runs a test-first pipeline on every push to `main` and pull request:
 1. **`test` job**: runs `npm ci`, `npm test`, `python tests/test_lib_units.py`, `python tests/test_frontend_e2e.py`, and a `docker build -t jomaa:ci .` smoke check.
 2. **`deploy` job** (`main` pushes & manual dispatch only): connects over Tailscale and triggers the Coolify deploy webhook once the repository secrets `TS_OAUTH_CLIENT_ID`, `TS_OAUTH_SECRET`, `COOLIFY_WEBHOOK_URL`, and `COOLIFY_API_TOKEN` are configured (if unset, it logs a warning with setup instructions and skips deployment cleanly).
+3. **Production ingress**: public HTTPS traffic is served at `https://jomaa.dev` (`www.jomaa.dev` redirects to `https://jomaa.dev`) via Cloudflare Tunnel -> Coolify Traefik (`http://127.0.0.1:80`), while Tailscale stays private for Coolify administration, SSH, and GitHub Actions deploy webhooks.
 
 ### Running the Python CLI Skill Locally
 1. Create a `.env` file in the repository root with `TECHNION_EMAIL` and `TECHNION_PASSWORD`.

@@ -1,8 +1,8 @@
 # Technion Assignments — Technical Architecture & Scraping Specification
 
-> **Purpose of this document**: This specification details the internal authentication, session management, LTI handoff, and HTML/AJAX scraping flows used by both the **Vercel Serverless Web App** ([`api/`](../api/)) and the **Python CLI Skill** ([`.agents/skills/technion-assignments/scripts/fetch_assignments.py`](../.agents/skills/technion-assignments/scripts/fetch_assignments.py)).
+> **Purpose of this document**: This specification details the internal authentication, session management, LTI handoff, and HTML/AJAX scraping flows used by both the **Self-Hosted Web App** ([`server.js`](../server.js) + [`api/`](../api/)) and the **Python CLI Skill** ([`.agents/skills/technion-assignments/scripts/fetch_assignments.py`](../.agents/skills/technion-assignments/scripts/fetch_assignments.py)).
 >
-> *Terminology Note*: The Technion homework and grading platforms scraped by this project are **Technion Moodle** (`https://moodle26.technion.ac.il`) and **Technion WeBWorK** (`https://webwork.technion.ac.il/webwork2`, including its `/grades` view).
+> *Terminology Note*: The Technion homework and grading platforms scraped by this project are **Technion Moodle** (`https://moodle26.technion.ac.il`), **Technion WeBWorK** (`https://webwork.technion.ac.il/webwork2`, including its `/grades` view), and **Gradescope** (`https://www.gradescope.com`, via Moodle LTI 1.3 or direct login).
 
 ---
 
@@ -45,6 +45,10 @@ Technion accounts use **Microsoft Entra ID (`login.microsoftonline.com`)** with 
    - Persist both persistent cookies (`MoodleSession`, `MOODLEID1_`, Microsoft `ESTSAUTH*`, `buid`, `fpc`) and **session cookies** (`expires = -1`) across sessions so users rarely need to re-authenticate.
 5. **Task Exclusion Rules (`api/_lib/task-filters.js`)**:
    - Filter out non-homework modules (`zoom`) and administrative/reserve-duty modules (`מילואים` / `מלואים` / `miluim` / `reserve duty`) before returning assignments.
+6. **SSRF & Domain Allowlisting (`api/_lib/url-safety.js`)**:
+   - Enforce HTTPS allowlists for Technion, Gradescope, and Microsoft hosts on both server-side `fetch` calls and Playwright `context.route` requests.
+7. **Warm Browser Pool Isolation (`api/_lib/browser-pool.js`)**:
+   - Bound concurrent Chromium logins with an isolated `BrowserContext` per login so there is zero cross-user cookie sharing.
 
 ---
 
