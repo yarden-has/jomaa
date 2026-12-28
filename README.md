@@ -6,7 +6,7 @@ This repository consists of two main components:
 1. **Android Application (`android/` + `web/`)** — A zero-server, on-device Android app (`app.jomaa.android`) that performs Microsoft Entra ID login and all Moodle/WeBWorK/Gradescope scraping directly from the user's Android device IP.
 2. **[AI Agent Skill & CLI Scraper (`.agents/skills/technion-assignments/`)](.agents/skills/technion-assignments/SKILL.md)** — A Python + Playwright skill and command-line utility that enables AI coding agents (or local terminal users) to fetch and inspect upcoming assignments.
 
-> For the scraping protocol, LTI handoff details, and HTML/AJAX parsing rules, see **[`docs/scraping-specification.md`](docs/scraping-specification.md)**. For the Android architecture design, see **[`docs/superpowers/specs/2026-12-22-android-app-refactor-design.md`](docs/superpowers/specs/2026-12-22-android-app-refactor-design.md)**.
+> For the scraping protocol, LTI handoff details, and HTML/AJAX parsing rules, see **[`docs/scraping-specification.md`](docs/scraping-specification.md)**.
 
 ---
 

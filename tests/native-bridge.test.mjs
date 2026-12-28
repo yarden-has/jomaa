@@ -148,7 +148,7 @@ test("openAuth resolves success, cancelled, and error results and ignores malfor
     status: "success",
     provider: "gradescope",
     cookies: [{ name: "MoodleSession", value: "v1", domain: "moodle26.technion.ac.il", path: "/" }],
-    userLabel: "Yarden",
+    userLabel: "Student",
     userEmail: "student@campus.technion.ac.il",
     cookiesCleared: true,
     sesskey: "sk_from_auth"
@@ -156,7 +156,7 @@ test("openAuth resolves success, cancelled, and error results and ignores malfor
   const res1 = await pSuccess;
   assert.equal(res1.status, "success");
   assert.equal(res1.provider, "gradescope");
-  assert.equal(res1.userLabel, "Yarden");
+  assert.equal(res1.userLabel, "Student");
   assert.equal(res1.userEmail, "student@campus.technion.ac.il");
   assert.equal(res1.cookies.length, 1);
   assert.equal(res1.cookiesCleared, true);

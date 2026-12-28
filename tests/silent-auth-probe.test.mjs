@@ -87,7 +87,7 @@ test("SilentMoodleAuthRunner Microsoft Entra ID probe handles real Chromium DOM 
               <div class="table" role="button" tabindex="0"
                    data-test-id="student@campus.technion.ac.il"
                    onclick="window.__clicked.push('student@campus.technion.ac.il')">
-                <div>Yarden</div>
+                <div>Student Name</div>
                 <small>student@campus.technion.ac.il</small>
                 <small>Signed in</small>
               </div>

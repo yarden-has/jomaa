@@ -94,7 +94,7 @@ class HostAllowlistTest {
     assertTrue(
       HostAllowlist.applyMicrosoftLoginHintUrl(
         "https://login.microsoftonline.com/tenant/oauth2/authorize?client_id=1",
-        "Yarden Cohen"
+        "Student Name"
       ) == null
     )
   }

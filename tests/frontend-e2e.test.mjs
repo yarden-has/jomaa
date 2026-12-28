@@ -100,7 +100,7 @@ function buildMockBridgeScript(config = {}) {
               status: "success",
               provider: "moodle",
               cookies: [{ name: "MoodleSession", value: "still_bad", domain: "moodle26.technion.ac.il", path: "/" }],
-              userLabel: "Yarden"
+              userLabel: "Student"
             };
           }
           if (state.mode === "switch_account") {
@@ -119,8 +119,8 @@ function buildMockBridgeScript(config = {}) {
             status: "success",
             provider: "moodle",
             cookies: [{ name: "MoodleSession", value: "valid_sess", domain: "moodle26.technion.ac.il", path: "/" }],
-            userLabel: "Yarden Cohen",
-            userEmail: "yarden@campus.technion.ac.il",
+            userLabel: "Student Name",
+            userEmail: "student@campus.technion.ac.il",
             cookiesCleared: false
           };
         },
@@ -387,12 +387,12 @@ test("Android mobile UI E2E: sync, auth handoff, filters, sorting, hide/undo, th
     assert.equal(testStateAfterSync.authCalls.length, 2);
     assert.equal(testStateAfterSync.authCalls[0].silentFirst, true);
     assert.equal(testStateAfterSync.authCalls[1].provider, "gradescope");
-    assert.equal(testStateAfterSync.authCalls[1].emailHint, "yarden@campus.technion.ac.il");
+    assert.equal(testStateAfterSync.authCalls[1].emailHint, "student@campus.technion.ac.il");
     assert.equal(await page.evaluate(() => window.__xss || 0), 0);
 
     // Header updated with userLabel from AuthActivity
     const statusText = await page.locator("#userStatusText").innerText();
-    assert.ok(statusText.includes("Yarden Cohen"), `Expected user label in header, got: ${statusText}`);
+    assert.ok(statusText.includes("Student Name"), `Expected user label in header, got: ${statusText}`);
 
     // Verify excluded tasks (Zoom & Sandbox) never appear and open counts are accurate
     const allText = await page.locator("#coursesContainer").innerText();
