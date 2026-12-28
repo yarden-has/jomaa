@@ -1,3 +1,5 @@
+> **Historical Document — Superseded Hosting Architecture**: Jomaa has migrated off Vercel Serverless (`vercel.json` and `@sparticuz/chromium` removed) to a self-hosted Docker/Coolify Node.js server (`server.js` + `api/_lib/browser-pool.js`) exposed via Cloudflare Tunnel at `https://jomaa.dev`. See [`README.md`](../../../README.md), [`PRODUCT.md`](../../../PRODUCT.md), and [`docs/scraping-specification.md`](../../scraping-specification.md) for current documentation.
+
 # Technion Assignments Web App (Vercel Stateless Architecture) — Design Specification
 
 **Date**: 2026-11-14
