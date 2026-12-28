@@ -190,6 +190,23 @@ function normalizeCookiesForPlaywright(cookies = []) {
   return valid;
 }
 
+export function shouldAbortAuthResource(reqUrl, resourceType = "") {
+  const type = String(resourceType || "").toLowerCase();
+  if (["image", "media", "font"].includes(type)) {
+    return true;
+  }
+  let host = "";
+  try {
+    host = new URL(reqUrl).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (/^moodle\d*\.technion\.ac\.il$/i.test(host) && ["stylesheet", "other"].includes(type)) {
+    return true;
+  }
+  return false;
+}
+
 export default async function authHandler(req, res) {
   if (req.method === "GET") {
     const attemptId = req.query?.attemptId || new URL(req.url, "http://localhost").searchParams.get("attemptId");
@@ -347,8 +364,10 @@ export default async function authHandler(req, res) {
     }
 
     await context.route("**/*", (route) => {
-      const reqUrl = route.request().url();
-      if (!isAllowedBrowserRequestUrl(reqUrl)) {
+      const request = route.request();
+      const reqUrl = request.url();
+      const resourceType = typeof request.resourceType === "function" ? request.resourceType() : "";
+      if (!isAllowedBrowserRequestUrl(reqUrl) || shouldAbortAuthResource(reqUrl, resourceType)) {
         return route.abort("blockedbyclient");
       }
       return route.continue();

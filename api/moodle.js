@@ -32,16 +32,70 @@ function getMoodleStatusCheckUrl(url, fallbackCmid = "") {
   }
 }
 
-async function callMoodleAjax(fetchImpl, moodleUrl, sesskey, cookieJar, methodname, args) {
+const TRANSIENT_NETWORK_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_BODY_TIMEOUT",
+  "UND_ERR_SOCKET",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "ECONNREFUSED",
+  "EPIPE",
+  "EAI_AGAIN",
+  "ENOTFOUND",
+  "EHOSTUNREACH"
+]);
+
+export function isTransientNetworkError(err) {
+  if (!err || err.statusCode) {
+    return false;
+  }
+  const code = String(err?.cause?.code || err?.code || "").toUpperCase();
+  if (code && TRANSIENT_NETWORK_CODES.has(code)) {
+    return true;
+  }
+  if (err?.name === "TypeError" && /fetch failed|networkerror|failed to fetch/i.test(String(err?.message || ""))) {
+    return true;
+  }
+  return false;
+}
+
+export async function fetchWithTransientRetry(
+  fetchImpl,
+  url,
+  init,
+  { maxAttempts = 3, retryDelaysMs = [1000, 2500] } = {}
+) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      return await fetchImpl(url, init);
+    } catch (err) {
+      if (!isTransientNetworkError(err) || attempt >= maxAttempts - 1) {
+        throw err;
+      }
+      const delay = retryDelaysMs[attempt] ?? retryDelaysMs[retryDelaysMs.length - 1] ?? 1000;
+      if (delay > 0) {
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+}
+
+async function callMoodleAjax(fetchImpl, moodleUrl, sesskey, cookieJar, methodname, args, retryDelaysMs) {
   const endpoint = `${moodleUrl}/lib/ajax/service.php?sesskey=${encodeURIComponent(sesskey)}&info=${encodeURIComponent(methodname)}`;
-  const resp = await fetchImpl(endpoint, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "Cookie": serializeCookieHeader(cookieJar, endpoint)
+  const resp = await fetchWithTransientRetry(
+    fetchImpl,
+    endpoint,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Cookie": serializeCookieHeader(cookieJar, endpoint)
+      },
+      body: JSON.stringify([{ index: 0, methodname, args }])
     },
-    body: JSON.stringify([{ index: 0, methodname, args }])
-  });
+    { retryDelaysMs }
+  );
   const data = await resp.json();
   if (Array.isArray(data) && data.length > 0) {
     if (data[0].error) {
@@ -210,7 +264,8 @@ export async function executeMoodleSync({
   moodleCalProp = "",
   cachedCourses = [],
   fetchImpl = globalThis.fetch,
-  nowTs = Math.floor(Date.now() / 1000)
+  nowTs = Math.floor(Date.now() / 1000),
+  retryDelaysMs = [1000, 2500]
 }) {
   const cleanMoodleUrl = assertAllowedMoodleUrl(moodleUrl);
   let cookieJar = Array.isArray(cookies) ? [...cookies] : [];
@@ -218,13 +273,18 @@ export async function executeMoodleSync({
 
   // 1. Verify Moodle session on /my/ and extract sesskey
   const myUrl = `${cleanMoodleUrl}/my/`;
-  const myResp = await fetchImpl(myUrl, {
-    method: "GET",
-    headers: {
-      "Cookie": serializeCookieHeader(cookieJar, myUrl)
+  const myResp = await fetchWithTransientRetry(
+    fetchImpl,
+    myUrl,
+    {
+      method: "GET",
+      headers: {
+        "Cookie": serializeCookieHeader(cookieJar, myUrl)
+      },
+      redirect: "follow"
     },
-    redirect: "follow"
-  });
+    { retryDelaysMs }
+  );
   cookieJar = mergeCookieJars(cookieJar, extractSetCookies(myResp, myUrl));
   const finalMyUrl = myResp.url || myUrl;
   const myHtml = await myResp.text();
@@ -282,16 +342,32 @@ export async function executeMoodleSync({
   // 2. Fetch Timeline Action Events, Enrolled Courses, and (if missing) Calendar Export Token in parallel
   const timesortFrom = nowTs - (includeClosed ? 14 * 86400 : 86400);
   const [eventsData, coursesData, fetchedCalProp] = await Promise.all([
-    callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_calendar_get_action_events_by_timesort", {
-      timesortfrom: timesortFrom,
-      limitnum: 50
-    }).catch(() => ({ events: [] })),
-    callMoodleAjax(fetchImpl, cleanMoodleUrl, sesskey, cookieJar, "core_course_get_enrolled_courses_by_timeline_classification", {
-      offset: 0,
-      limit: 100,
-      classification: "inprogress",
-      sort: "fullname"
-    }).catch(() => ({ courses: [] })),
+    callMoodleAjax(
+      fetchImpl,
+      cleanMoodleUrl,
+      sesskey,
+      cookieJar,
+      "core_calendar_get_action_events_by_timesort",
+      {
+        timesortfrom: timesortFrom,
+        limitnum: 50
+      },
+      retryDelaysMs
+    ).catch(() => ({ events: [] })),
+    callMoodleAjax(
+      fetchImpl,
+      cleanMoodleUrl,
+      sesskey,
+      cookieJar,
+      "core_course_get_enrolled_courses_by_timeline_classification",
+      {
+        offset: 0,
+        limit: 100,
+        classification: "inprogress",
+        sort: "fullname"
+      },
+      retryDelaysMs
+    ).catch(() => ({ courses: [] })),
     activeCalProp
       ? Promise.resolve(activeCalProp)
       : fetchMoodleCalendarExportProp(fetchImpl, cleanMoodleUrl, sesskey, cookieJar)
@@ -563,9 +639,20 @@ export default async function moodleHandler(req, res) {
     res.setHeader("Content-Type", "application/json; charset=utf-8");
     res.end(JSON.stringify(result));
   } catch (err) {
-    const status = err?.statusCode || 500;
+    const transientNetErr = isTransientNetworkError(err);
+    const status = err?.statusCode || (transientNetErr ? 502 : 500);
+    if (status >= 500) {
+      const causeCode = err?.cause?.code || err?.code || "";
+      console.error(`[moodle] sync failed (${status}): ${err?.message || "MOODLE_SYNC_ERROR"}${causeCode ? ` (${causeCode})` : ""}`);
+    }
     res.statusCode = status;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.end(JSON.stringify({ error: err?.message || "MOODLE_SYNC_ERROR" }));
+    res.end(
+      JSON.stringify({
+        error: transientNetErr
+          ? "לא ניתן להתחבר לשרתי Moodle של הטכניון כרגע (תם הזמן לחיבור). החיבור שלך נשמר — נסה ללחוץ על 'סנכרן עכשיו' בעוד מספר שניות."
+          : (err?.message || "MOODLE_SYNC_ERROR")
+      })
+    );
   }
 }

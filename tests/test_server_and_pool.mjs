@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import http from "node:http";
 import { describe, it } from "node:test";
+import { shouldAbortAuthResource } from "../api/auth.js";
 import {
   AuthQueueFullError,
   createBrowserPool
 } from "../api/_lib/browser-pool.js";
 import { fetchWithCookieJar } from "../api/_lib/cookies.js";
+import moodleHandler, {
+  executeMoodleSync,
+  fetchWithTransientRetry,
+  isTransientNetworkError
+} from "../api/moodle.js";
 import {
   assertAllowedExternalUrl,
   assertAllowedMoodleUrl,
@@ -704,5 +710,179 @@ describe("url-safety SSRF protection", () => {
     } finally {
       await close();
     }
+  });
+});
+
+describe("moodle transient fetch resilience & auth asset filtering", () => {
+  it("classifies transient network errors accurately", () => {
+    const connectTimeout = new TypeError("fetch failed");
+    connectTimeout.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+    assert.equal(isTransientNetworkError(connectTimeout), true);
+
+    const resetErr = new Error("socket hang up");
+    resetErr.code = "ECONNRESET";
+    assert.equal(isTransientNetworkError(resetErr), true);
+
+    assert.equal(isTransientNetworkError(new TypeError("fetch failed")), true);
+
+    const invalidUrlErr = new Error("INVALID_URL");
+    invalidUrlErr.statusCode = 400;
+    assert.equal(isTransientNetworkError(invalidUrlErr), false);
+
+    assert.equal(isTransientNetworkError(new Error("boom")), false);
+  });
+
+  it("retries transient errors up to maxAttempts and skips non-transient errors/HTTP responses", async () => {
+    let attempts = 0;
+    const okResp = { ok: true, status: 200 };
+    const result = await fetchWithTransientRetry(
+      async () => {
+        attempts++;
+        if (attempts < 3) {
+          const err = new TypeError("fetch failed");
+          err.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+          throw err;
+        }
+        return okResp;
+      },
+      "https://moodle26.technion.ac.il/my/",
+      { method: "GET" },
+      { retryDelaysMs: [0, 0] }
+    );
+    assert.equal(result, okResp);
+    assert.equal(attempts, 3);
+
+    let urlErrAttempts = 0;
+    await assert.rejects(
+      () =>
+        fetchWithTransientRetry(
+          async () => {
+            urlErrAttempts++;
+            const err = new Error("INVALID_URL");
+            err.statusCode = 400;
+            throw err;
+          },
+          "https://moodle26.technion.ac.il/my/",
+          { method: "GET" },
+          { retryDelaysMs: [0, 0] }
+        ),
+      (err) => err.statusCode === 400
+    );
+    assert.equal(urlErrAttempts, 1);
+
+    let httpErrAttempts = 0;
+    const http500 = { ok: false, status: 500 };
+    const httpRes = await fetchWithTransientRetry(
+      async () => {
+        httpErrAttempts++;
+        return http500;
+      },
+      "https://moodle26.technion.ac.il/my/",
+      { method: "GET" },
+      { retryDelaysMs: [0, 0] }
+    );
+    assert.equal(httpRes, http500);
+    assert.equal(httpErrAttempts, 1);
+  });
+
+  it("succeeds in executeMoodleSync when GET /my/ hits a transient timeout then recovers", async () => {
+    let myCalls = 0;
+    const mockFetch = async (url) => {
+      if (url.endsWith("/my/")) {
+        myCalls++;
+        if (myCalls === 1) {
+          const err = new TypeError("fetch failed");
+          err.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+          throw err;
+        }
+        return {
+          ok: true,
+          status: 200,
+          url,
+          headers: new Headers(),
+          text: async () =>
+            '<body class="loggedin"><script>var M = {"cfg":{"sesskey":"abc123"}};</script><a href="/login/logout.php">Logout</a></body>'
+        };
+      }
+      if (url.includes("lib/ajax/service.php")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => [{ error: false, data: { events: [], courses: [] } }]
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        url,
+        headers: new Headers(),
+        text: async () => ""
+      };
+    };
+
+    const res = await executeMoodleSync({
+      cookies: [{ name: "MoodleSession", value: "tok", domain: "moodle26.technion.ac.il", path: "/" }],
+      fetchImpl: mockFetch,
+      retryDelaysMs: [0, 0]
+    });
+    assert.equal(myCalls, 2);
+    assert.deepEqual(res.courses, []);
+    assert.deepEqual(res.assignments, []);
+  });
+
+  it("returns HTTP 502 with a Hebrew timeout message from moodleHandler when retries are exhausted", async () => {
+    const origFetch = globalThis.fetch;
+    let calls = 0;
+    globalThis.fetch = async () => {
+      calls++;
+      const err = new TypeError("fetch failed");
+      err.cause = { code: "UND_ERR_CONNECT_TIMEOUT" };
+      throw err;
+    };
+    try {
+      let bodyText = "";
+      const res = {
+        statusCode: 0,
+        headers: {},
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v;
+        },
+        end(chunk) {
+          if (chunk) bodyText += chunk;
+        }
+      };
+      await moodleHandler(
+        { method: "POST", body: { cookies: [{ name: "MoodleSession", value: "tok" }] } },
+        res
+      );
+      assert.equal(calls, 3);
+      assert.equal(res.statusCode, 502);
+      const parsed = JSON.parse(bodyText);
+      assert.match(parsed.error, /לא ניתן להתחבר לשרתי Moodle/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("aborts unnecessary Moodle/media auth assets while keeping auth-critical resources", () => {
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/logo.png", "image"), true);
+    assert.equal(shouldAbortAuthResource("https://aadcdn.msauth.net/font.woff2", "font"), true);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/video.mp4", "media"), true);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/theme/styles.css", "stylesheet"), true);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/favicon.ico", "other"), true);
+
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/my/", "document"), false);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/app.js", "script"), false);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/ajax", "xhr"), false);
+    assert.equal(shouldAbortAuthResource("https://moodle26.technion.ac.il/ajax", "fetch"), false);
+
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/common/oauth2", "document"), false);
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/app.js", "script"), false);
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/login.css", "stylesheet"), false);
+    assert.equal(shouldAbortAuthResource("https://aadcdn.msauth.net/core.css", "stylesheet"), false);
+    assert.equal(shouldAbortAuthResource("https://aadcdn.msauth.net/core.js", "script"), false);
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/common/SAS", "fetch"), false);
+    assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/common/SAS", "xhr"), false);
   });
 });
