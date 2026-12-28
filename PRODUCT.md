@@ -1,7 +1,5 @@
 # Product
 
-<!-- impeccable:product-schema 1 -->
-
 ## Platform
 
 android
@@ -45,7 +43,7 @@ A zero-server, on-device Hebrew RTL Android deadline tracker (`app.jomaa.android
 
 - **Android shell**: `android/app/src/main/java/app/jomaa/android/` (`MainActivity.kt`, `AuthActivity.kt`, `NativeHttpBridge.kt`, `CookieExtractor.kt`, `HostAllowlist.kt`).
 - **Bundled web UI & pure-JS scrapers**: `web/index.html`, `web/styles.css`, `web/app.js`, `web/native-bridge.js`, and `web/scrapers/*`.
-- **Technical specifications**: `docs/scraping-specification.md` and `docs/superpowers/specs/2026-12-22-android-app-refactor-design.md`.
+- **Technical specifications**: `docs/scraping-specification.md`.
 - **Automated verification**: `tests/scrapers.test.mjs`, `tests/native-bridge.test.mjs`, `tests/frontend-e2e.test.mjs`, and Android JUnit tests (`CookieExtractorTest.kt`, `HostAllowlistTest.kt`).
 - **Absences (do not fabricate)**: No public user testimonials, usage metrics, press coverage, or official Technion endorsements exist.
 

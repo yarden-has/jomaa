@@ -102,7 +102,7 @@ test("html parsers: sesskey, login_hint, ICS, course page, submission, LTI, WeBW
   assert.equal(
     applyMicrosoftLoginHint(
       "https://login.microsoftonline.com/f1502c4c-ee2e-411c-9715-c855f6753b84/oauth2/authorize?client_id=abc&prompt=login",
-      "Yarden Cohen"
+      "Student Name"
     ),
     null
   );

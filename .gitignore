@@ -6,7 +6,9 @@ __pycache__/
 *.pyc
 output/
 .hallmark/
+.impeccable/
 .superpowers/
+docs/superpowers/
 node_modules/
 .vercel/
 .worktrees/
