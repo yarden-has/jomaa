@@ -1,7 +1,5 @@
 # Product
 
-<!-- impeccable:product-schema 1 -->
-
 ## Platform
 
 web
@@ -47,7 +45,7 @@ A stateless, zero-database Hebrew RTL deadline tracker that unifies Technion Moo
 - **Live deployment**: `https://jomaa.dev/`
 - **Web application source**: `public/index.html`, `public/app.js`, `public/styles.css`, and HTTP server and route handlers in `server.js` and `api/` (`auth.js`, `moodle.js`, `webwork.js`, `gradescope.js`, `api/_lib/` including `browser-pool.js` and `url-safety.js`).
 - **Deployment & CI configuration**: `Dockerfile`, `docker-compose.yml`, and `.github/workflows/deploy.yml`.
-- **Technical specifications**: `docs/scraping-specification.md` and `docs/superpowers/specs/2026-11-14-vercel-assignments-web-design.md` (historical initial design spec, superseded on hosting/runtime).
+- **Technical specifications**: `docs/scraping-specification.md`.
 - **Automated verification**: `tests/test_server_and_pool.mjs`, `tests/test_lib_units.py`, and `tests/test_frontend_e2e.py`.
 - **Absences (do not fabricate)**: No public user testimonials, usage metrics, press coverage, or official Technion endorsements exist.
 

@@ -74,8 +74,7 @@ A self-contained agent skill that allows AI assistants (such as Claude Code, Ant
 ├── .dockerignore
 ├── docker-compose.yml             # Coolify-compatible Compose service definition
 ├── docs/                          # Documentation & Specifications
-│   ├── scraping-specification.md  # In-depth technical scraping & protocol specification
-│   └── superpowers/               # Design specs and implementation plans
+│   └── scraping-specification.md  # In-depth technical scraping & protocol specification
 └── package.json
 ```
 
@@ -139,4 +138,3 @@ npm test
 ## 4. Technical Documentation
 
 - **[Technical Architecture & Scraping Specification (`docs/scraping-specification.md`)](docs/scraping-specification.md)** — Detailed documentation of the Moodle OIDC + Microsoft Entra ID 2FA flow, anti-lockout circuit breaker rules, Moodle AJAX RPC endpoints, LTI form handoffs to WeBWorK/Gradescope, and Hebrew/Israeli date parsing rules.
-- **[Web App Design Specification (`docs/superpowers/specs/2026-11-14-vercel-assignments-web-design.md`)](docs/superpowers/specs/2026-11-14-vercel-assignments-web-design.md)** — Historical initial UI/UX architecture and design decisions.
