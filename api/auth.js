@@ -1,4 +1,4 @@
-import { extractMoodleSesskey, applyMicrosoftLoginHint } from "./_lib/html-parsers.js";
+import { extractMoodleSesskey, applyMicrosoftLoginHint, detectUpstreamBlockPage } from "./_lib/html-parsers.js";
 import { trySilentOidcRefresh } from "./moodle.js";
 import { acquireAuthSlot } from "./_lib/browser-pool.js";
 import {
@@ -378,6 +378,11 @@ export default async function authHandler(req, res) {
     // 1. Check if existing cookies already grant a Moodle session
     await page.goto(`${cleanMoodleUrl}/my/`, { waitUntil: "domcontentloaded", timeout: 20000 });
     const initialHtml = await page.content();
+    const initialWafBlock = detectUpstreamBlockPage(initialHtml);
+    if (initialWafBlock) {
+      console.error(`[auth] upstream WAF rejected /my/ (supportId=${initialWafBlock.supportId || "unknown"})`);
+      throw new Error("שרת Moodle של הטכניון חסם זמנית את ההתחברות מהשרת. אנא נסה שוב בעוד מספר דקות.");
+    }
     const initialUrl = page.url();
     if (
       initialUrl.startsWith(cleanMoodleUrl) &&
@@ -398,6 +403,13 @@ export default async function authHandler(req, res) {
       waitUntil: "domcontentloaded",
       timeout: 25000
     });
+
+    const oidcHtml = await page.content().catch(() => "");
+    const oidcWafBlock = detectUpstreamBlockPage(oidcHtml);
+    if (oidcWafBlock) {
+      console.error(`[auth] upstream WAF rejected /auth/oidc/ (supportId=${oidcWafBlock.supportId || "unknown"})`);
+      throw new Error("שרת Moodle של הטכניון חסם זמנית את ההתחברות מהשרת. אנא נסה שוב בעוד מספר דקות.");
+    }
 
     // Strict Single-Shot Step Flags
     let loginHintApplied = false;

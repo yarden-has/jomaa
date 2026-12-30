@@ -8,6 +8,7 @@ import {
 } from "./_lib/url-safety.js";
 import {
   decodeHtmlEntities,
+  detectUpstreamBlockPage,
   extractMoodleSesskey,
   applyMicrosoftLoginHint,
   extractMoodleCalendarExportProp,
@@ -288,6 +289,17 @@ export async function executeMoodleSync({
   cookieJar = mergeCookieJars(cookieJar, extractSetCookies(myResp, myUrl));
   const finalMyUrl = myResp.url || myUrl;
   const myHtml = await myResp.text();
+
+  const wafBlock = detectUpstreamBlockPage(myHtml);
+  if (wafBlock) {
+    const err = new Error(
+      "שרת Moodle של הטכניון חסם זמנית את הבקשה מהשרת. אנא נסה שוב בעוד מספר דקות."
+    );
+    err.statusCode = 503;
+    err.code = "UPSTREAM_WAF_REJECTED";
+    err.supportId = wafBlock.supportId;
+    throw err;
+  }
 
   const isRedirectedToAuth =
     finalMyUrl.includes("/login/") ||
@@ -643,7 +655,10 @@ export default async function moodleHandler(req, res) {
     const status = err?.statusCode || (transientNetErr ? 502 : 500);
     if (status >= 500) {
       const causeCode = err?.cause?.code || err?.code || "";
-      console.error(`[moodle] sync failed (${status}): ${err?.message || "MOODLE_SYNC_ERROR"}${causeCode ? ` (${causeCode})` : ""}`);
+      const supportSuffix = err?.supportId ? `, supportId=${err.supportId}` : "";
+      console.error(
+        `[moodle] sync failed (${status}): ${err?.message || "MOODLE_SYNC_ERROR"}${causeCode ? ` (${causeCode}${supportSuffix})` : ""}`
+      );
     }
     res.statusCode = status;
     res.setHeader("Content-Type", "application/json; charset=utf-8");
