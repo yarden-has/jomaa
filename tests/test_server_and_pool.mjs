@@ -7,6 +7,7 @@ import {
   createBrowserPool
 } from "../api/_lib/browser-pool.js";
 import { fetchWithCookieJar } from "../api/_lib/cookies.js";
+import { detectUpstreamBlockPage } from "../api/_lib/html-parsers.js";
 import moodleHandler, {
   executeMoodleSync,
   fetchWithTransientRetry,
@@ -884,5 +885,69 @@ describe("moodle transient fetch resilience & auth asset filtering", () => {
     assert.equal(shouldAbortAuthResource("https://aadcdn.msauth.net/core.js", "script"), false);
     assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/common/SAS", "fetch"), false);
     assert.equal(shouldAbortAuthResource("https://login.microsoftonline.com/common/SAS", "xhr"), false);
+  });
+});
+
+describe("upstream F5 WAF block detection", () => {
+  const f5BlockHtml =
+    "<html><head><title>Request Rejected</title></head><body>The requested URL was rejected. Please consult with your administrator.<br><br>Your support ID is: 16264560294173777698<br><br><a href='javascript:history.back();'>[Go Back]</a></body></html>";
+
+  it("detects F5 Request Rejected HTML and extracts supportId while ignoring normal Moodle HTML", () => {
+    assert.deepEqual(detectUpstreamBlockPage(f5BlockHtml), {
+      blocked: true,
+      supportId: "16264560294173777698"
+    });
+    assert.equal(
+      detectUpstreamBlockPage('<body class="loggedin"><a href="/login/logout.php">Logout</a></body>'),
+      null
+    );
+  });
+
+  it("fails fast with 503 UPSTREAM_WAF_REJECTED in executeMoodleSync instead of 401 SESSION_EXPIRED", async () => {
+    const mockFetch = async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      headers: new Headers(),
+      text: async () => f5BlockHtml
+    });
+
+    await assert.rejects(
+      () => executeMoodleSync({ cookies: [], fetchImpl: mockFetch, retryDelaysMs: [0, 0] }),
+      (err) =>
+        err.statusCode === 503 &&
+        err.code === "UPSTREAM_WAF_REJECTED" &&
+        err.supportId === "16264560294173777698"
+    );
+  });
+
+  it("returns HTTP 503 with Hebrew WAF message from moodleHandler on F5 block page", async () => {
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => ({
+      ok: true,
+      status: 200,
+      url,
+      headers: new Headers(),
+      text: async () => f5BlockHtml
+    });
+    try {
+      let bodyText = "";
+      const res = {
+        statusCode: 0,
+        headers: {},
+        setHeader(k, v) {
+          this.headers[k.toLowerCase()] = v;
+        },
+        end(chunk) {
+          if (chunk) bodyText += chunk;
+        }
+      };
+      await moodleHandler({ method: "POST", body: { cookies: [] } }, res);
+      assert.equal(res.statusCode, 503);
+      const parsed = JSON.parse(bodyText);
+      assert.match(parsed.error, /חסם זמנית את הבקשה/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

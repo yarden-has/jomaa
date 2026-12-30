@@ -19,6 +19,18 @@ export function stripHtmlTags(html) {
     .trim();
 }
 
+export function detectUpstreamBlockPage(html) {
+  const s = String(html ?? "");
+  if (!/<title>\s*Request Rejected\s*<\/title>/i.test(s) && !/The requested URL was rejected/i.test(s)) {
+    return null;
+  }
+  const m = s.match(/Your support ID is:\s*([0-9A-Za-z-]+)/i);
+  return {
+    blocked: true,
+    supportId: m ? m[1] : null
+  };
+}
+
 export function extractMoodleSesskey(html) {
   const s = String(html ?? "");
   if (/\bnotloggedin\b/i.test(s)) {
